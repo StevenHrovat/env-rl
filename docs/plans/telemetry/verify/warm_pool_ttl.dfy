@@ -643,6 +643,21 @@ module WarmPoolTtl {
     requires Inv(s) && a in s.claiming
     ensures Inv(ClaimOk(s, a, r, runReaped))
   {
+    if MayPool(s, s.claiming[a]) { ClaimOkLiveSafe(s, a, r, runReaped); }
+    else { ClaimOkReapedSafe(s, a, r, runReaped); }
+  }
+
+  lemma ClaimOkLiveSafe(s: State, a: Actor, r: Run, runReaped: bool)
+    requires Inv(s) && a in s.claiming && MayPool(s, s.claiming[a])
+    ensures Inv(ClaimOk(s, a, r, runReaped))
+  {
+    Frame(s, ClaimOk(s, a, r, runReaped));
+  }
+
+  lemma ClaimOkReapedSafe(s: State, a: Actor, r: Run, runReaped: bool)
+    requires Inv(s) && a in s.claiming && !MayPool(s, s.claiming[a])
+    ensures Inv(ClaimOk(s, a, r, runReaped))
+  {
     Frame(s, ClaimOk(s, a, r, runReaped));
   }
 
@@ -650,7 +665,13 @@ module WarmPoolTtl {
     requires Inv(s) && a in s.claiming
     ensures Inv(ClaimFail(s, a, retag))
   {
-    Frame(s, ClaimFail(s, a, retag));
+    var t := ClaimFail(s, a, retag);
+    Frame(s, t);
+    if MayPool(s, s.claiming[a]) {
+      assert a in s.owned && t.pool == s.pool + {a};
+    } else if a in s.owned {
+      assert a in t.removing && PendingRemoval(t, a);
+    }
   }
 
   lemma ExpireSafe(s: State, a: Actor)

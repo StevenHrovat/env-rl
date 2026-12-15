@@ -173,14 +173,7 @@ module OutputResume {
     && s.offErr == s.start + |s.err| && Covers(s.err, s.spoolErr, s.start)
     && s.received == |s.out| + |s.err|                                    // RECEIVED
     && (s.status.Done? ==> AtEnd(s))                                      // COMPLETE
-    && s.resumes == Reopens(s.history)                                    // RESUMES
-    && (s.status.Following? ==>
-          && s.failed < ATTEMPTS
-          && s.wait == WaitAfter(s.history, s.minWait, s.maxWait)         // WAIT
-          // BUDGET. The code resets `failed` when the attempt ends, the spec
-          // at the message.
-          && (s.att.None? || !s.att.v.progress ==> s.failed == TrailingDry(s.history)))
-    && (s.status.OutOfBudget? ==> s.failed == ATTEMPTS == TrailingDry(s.history))
+    && Counters(s)
     && (!s.status.Following? ==> s.att.None?)
     && (s.att.Some? ==>
           var a := s.att.v;
@@ -193,6 +186,19 @@ module OutputResume {
           && (!NoExit(a.wire) ==>
                 s.exited && a.curOut >= |s.spoolOut| && a.curErr >= |s.spoolErr|)
           && (a.exit ==> a.wire == [] && a.progress && AtEnd(s)))
+  }
+
+  // The counters against the history. Opaque, so the proofs about bytes do
+  // not carry it: a lemma that needs it says `reveal Counters()`.
+  opaque ghost predicate Counters(s: State) {
+    && s.resumes == Reopens(s.history)                                    // RESUMES
+    && (s.status.Following? ==>
+          && s.failed < ATTEMPTS
+          && s.wait == WaitAfter(s.history, s.minWait, s.maxWait)         // WAIT
+          // BUDGET. The code resets `failed` when the attempt ends, the spec
+          // at the message.
+          && (s.att.None? || !s.att.v.progress ==> s.failed == TrailingDry(s.history)))
+    && (s.status.OutOfBudget? ==> s.failed == ATTEMPTS == TrailingDry(s.history))
   }
 
   ghost predicate Init(s: State) {
@@ -356,32 +362,56 @@ module OutputResume {
     if h != [] { WaitInBounds(h[..|h| - 1], minWait, maxWait); }
   }
 
+  // The three functions of the history after one more ended attempt.
+  lemma HistoryStep(h: seq<Ended>, x: Ended, minWait: nat, maxWait: nat)
+    ensures TrailingDry(h + [x]) == if x.end.Broken? && !x.progress then 1 + TrailingDry(h) else 0
+    ensures Reopens(h + [x])
+         == Reopens(h) + (if x.end.Broken? && TrailingDry(h + [x]) < ATTEMPTS then 1 else 0)
+    ensures WaitAfter(h + [x], minWait, maxWait)
+         == match x.end
+            case Window => minWait
+            case Unresumable => WaitAfter(h, minWait, maxWait)
+            case Broken => Twice(if x.progress then minWait else WaitAfter(h, minWait, maxWait), maxWait)
+  {
+    var g := h + [x];
+    assert g[..|g| - 1] == h && g[|g| - 1] == x;
+  }
+
   // ------------------------------------------- the proof: every action is safe
   lemma InitSafe(s: State)
     requires Init(s)
     ensures Inv(s)
-  {}
+  {
+    reveal Counters();
+  }
 
   lemma WriteSafe(s: State, d: seq<Byte>, stdout: bool)
     requires Inv(s) && !s.exited
     ensures Inv(Write(s, d, stdout))
-  {}
+  {
+    reveal Counters();
+  }
 
   lemma ProcessExitSafe(s: State)
     requires Inv(s)
     ensures Inv(ProcessExit(s))
-  {}
+  {
+    reveal Counters();
+  }
 
   lemma OpenSafe(s: State)
     requires Inv(s) && s.status.Following? && s.att.None?
     ensures Inv(Open(s))
-  {}
+  {
+    reveal Counters();
+  }
 
   lemma SendSafe(s: State, n: nat, stdout: bool)
     requires Inv(s) && s.att.Some? && NoExit(s.att.v.wire) && !s.att.v.exit && n > 0
     requires if stdout then s.att.v.curOut + n <= |s.spoolOut| else s.att.v.curErr + n <= |s.spoolErr|
     ensures Inv(Send(s, n, stdout))
   {
+    reveal Counters();
     var a := s.att.v;
     var t := Send(s, n, stdout);
     var m := t.att.v.wire[|a.wire|];
@@ -399,39 +429,89 @@ module OutputResume {
     requires s.att.v.curOut >= |s.spoolOut| && s.att.v.curErr >= |s.spoolErr|
     ensures Inv(SendExit(s))
   {
+    reveal Counters();
     var a := s.att.v;
     BytesAppend(a.wire, Exit, true);
     BytesAppend(a.wire, Exit, false);
     assert (a.wire + [Exit])[..|a.wire|] == a.wire;
   }
 
+  // The wire after its first message, when that is not the exit message.
+  lemma WireTail(wire: seq<Msg>)
+    requires wire != [] && !wire[0].Exit? && ExitLast(wire)
+    ensures ExitLast(wire[1..]) && (NoExit(wire) ==> NoExit(wire[1..]))
+    ensures !NoExit(wire[1..]) ==> !NoExit(wire)
+  {
+    var rest := wire[1..];
+    if !NoExit(rest) {
+      var i :| 0 <= i < |rest| && rest[i].Exit?;
+      assert wire[i + 1].Exit?;
+    }
+    if rest != [] {
+      assert rest[..|rest| - 1] == wire[..|wire| - 1][1..];
+    }
+  }
+
+  // One stream when the client reads `chunk`: what it kept grows by it, and
+  // the rest of the wire continues from the new offset.
+  lemma StreamStep(got: seq<Byte>, chunk: seq<Byte>, rest: seq<Byte>, spool: seq<Byte>, start: nat)
+    requires Covers(got, spool, start) && Covers(chunk + rest, spool, start + |got|)
+    ensures Covers(got + chunk, spool, start) && Covers(rest, spool, start + |got| + |chunk|)
+  {
+    CoversSplit(chunk, rest, spool, start + |got|);
+    CoversJoin(got, chunk, spool, start);
+  }
+
+  // A received message changes no counter and sets `progress`.
+  lemma RecvKeepsCounters(s: State)
+    requires Counters(s) && s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
+    ensures Counters(Recv(s))
+  {
+    reveal Counters();
+  }
+
+  lemma RecvBytesSafe(s: State, stdout: bool)
+    requires Inv(s) && s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
+    requires if stdout then s.att.v.wire[0].Stdout? else s.att.v.wire[0].Stderr?
+    ensures Inv(Recv(s))
+  {
+    RecvKeepsCounters(s);
+    var a := s.att.v;
+    var m := a.wire[0];
+    var rest := a.wire[1..];
+    var t := Recv(s);
+    WireTail(a.wire);
+    assert Bytes(a.wire, true) == Chunk(m, true) + Bytes(rest, true);
+    assert Bytes(a.wire, false) == Chunk(m, false) + Bytes(rest, false);
+    if stdout {
+      StreamStep(s.out, m.data, Bytes(rest, true), s.spoolOut, s.start);
+      assert [] + Bytes(rest, false) == Bytes(rest, false);
+      assert t.out == s.out + m.data && t.err == s.err;
+    } else {
+      StreamStep(s.err, m.data, Bytes(rest, false), s.spoolErr, s.start);
+      assert [] + Bytes(rest, true) == Bytes(rest, true);
+      assert t.err == s.err + m.data && t.out == s.out;
+    }
+  }
+
+  lemma RecvExitSafe(s: State)
+    requires Inv(s) && s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
+    requires s.att.v.wire[0].Exit?
+    ensures Inv(Recv(s))
+  {
+    RecvKeepsCounters(s);
+    ExitFirstIsAlone(s.att.v.wire);
+    assert s.att.v.wire[1..] == [];
+  }
+
   lemma RecvSafe(s: State)
     requires Inv(s) && s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
     ensures Inv(Recv(s))
   {
-    var a := s.att.v;
-    var m := a.wire[0];
-    var rest := a.wire[1..];
-    assert Bytes(a.wire, true) == Chunk(m, true) + Bytes(rest, true);
-    assert Bytes(a.wire, false) == Chunk(m, false) + Bytes(rest, false);
-    CoversSplit(Chunk(m, true), Bytes(rest, true), s.spoolOut, s.offOut);
-    CoversSplit(Chunk(m, false), Bytes(rest, false), s.spoolErr, s.offErr);
-    CoversJoin(s.out, Chunk(m, true), s.spoolOut, s.start);
-    CoversJoin(s.err, Chunk(m, false), s.spoolErr, s.start);
-    if m.Exit? {
-      ExitFirstIsAlone(a.wire);
-    } else {
-      assert !NoExit(rest) ==> !NoExit(a.wire) by {
-        if !NoExit(rest) {
-          var i :| 0 <= i < |rest| && rest[i].Exit?;
-          assert a.wire[i + 1].Exit?;
-        }
-      }
-      assert ExitLast(rest) by {
-        if rest != [] {
-          assert rest[..|rest| - 1] == a.wire[..|a.wire| - 1][1..];
-        }
-      }
+    match s.att.v.wire[0] {
+      case Stdout(_) => RecvBytesSafe(s, true);
+      case Stderr(_) => RecvBytesSafe(s, false);
+      case Exit => RecvExitSafe(s);
     }
   }
 
@@ -439,10 +519,10 @@ module OutputResume {
     requires Inv(s) && s.att.Some?
     ensures Inv(EndAttempt(s, e))
   {
+    reveal Counters();
     var a := s.att.v;
     if !a.exit {
-      var h := s.history + [Ended(e, a.progress)];
-      assert h[..|h| - 1] == s.history;
+      HistoryStep(s.history, Ended(e, a.progress), s.minWait, s.maxWait);
       WaitInBounds(s.history, s.minWait, s.maxWait);
     }
   }
@@ -450,7 +530,9 @@ module OutputResume {
   lemma CancelSafe(s: State)
     requires Inv(s) && s.status.Following? && s.att.None?
     ensures Inv(Cancel(s))
-  {}
+  {
+    reveal Counters();
+  }
 
   // ------------------------------------------------- what the invariant gives
   // COMPLETE: a follow that returns has every byte of both spools from its
@@ -461,7 +543,9 @@ module OutputResume {
     ensures s.start >= |s.spoolOut| ==> s.out == []
     ensures s.start <= |s.spoolErr| ==> s.err == s.spoolErr[s.start..]
     ensures s.start >= |s.spoolErr| ==> s.err == []
-  {}
+  {
+    reveal Counters();
+  }
 
   // RS-13, RS-23: with the exit message the follow returns, however the
   // attempt ends, and the counters do not change.
@@ -469,7 +553,9 @@ module OutputResume {
     requires Inv(s) && s.att.Some? && s.att.v.exit
     ensures EndAttempt(s, e).status.Done?
     ensures EndAttempt(s, e).resumes == s.resumes && EndAttempt(s, e).history == s.history
-  {}
+  {
+    reveal Counters();
+  }
 
   // BUDGET: the loop never runs on after ATTEMPTS - 1 dry attempts in a row,
   // the next dry break ends it, and it opens no further attempt.
@@ -479,6 +565,7 @@ module OutputResume {
     ensures e.Broken? && !s.att.v.progress && TrailingDry(s.history) == ATTEMPTS - 1 ==>
               EndAttempt(s, e).status.OutOfBudget? && EndAttempt(s, e).resumes == s.resumes
   {
+    reveal Counters();
     EndAttemptSafe(s, e);
   }
 
@@ -487,6 +574,7 @@ module OutputResume {
     requires Inv(s) && s.status.Following?
     ensures s.minWait <= s.wait <= s.maxWait
   {
+    reveal Counters();
     WaitInBounds(s.history, s.minWait, s.maxWait);
   }
 
@@ -589,5 +677,7 @@ module OutputResume {
     ensures EndAttempt(Open(s), Broken).status.OutOfBudget?
     ensures EndAttempt(Open(s), Broken).failed == ATTEMPTS
     ensures EndAttempt(Open(s), Broken).resumes == s.resumes
-  {}
+  {
+    reveal Counters();
+  }
 }
