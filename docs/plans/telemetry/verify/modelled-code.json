@@ -177,6 +177,78 @@
         ],
         "sha256": "744e1d6ccc7166ffc04e78b2275a13c42c6e0005e871b56aba590a4634940d0a"
       }
+    },
+    "clients/python/src/ate_env_rl/follow.py": {
+      "_OUTPUT_ATTEMPTS": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "95d0526ea8f59ec3001b02448c12183b9eac536f9360c9195ff4cb064cfec1e2"
+      },
+      "_BACKOFF_S": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "94dbd558cc57c4b9683b3a012e990675551b6c9008a43fc967b7f9716cdbea79"
+      },
+      "follow_output": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "4882b537490e08fca107e4ff15cecd9c149ed6f9329adccc046d46169a272352"
+      },
+      "_attempt": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "5b11743dfdc53b046c6b4284d3d68468ce0015179dc1254b0805ef18be5dcada"
+      }
+    },
+    "clients/go/follow.go": {
+      "outputAttempts": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "4723522705061bb0486db323a90c5e524c3357ab1a2632fa74d96e7da5573788"
+      },
+      "Process.followOutput": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "d35ae6be95dc8f37f3fafe1c9bef129ff8af985c44e2a3a41b0aea91e2345432"
+      },
+      "Process.outputAttempt": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "f29935b559b276be2c2965df0c242784436e519b7ecb9e898278993532f4c665"
+      },
+      "addOffset": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "a388f694dd6c0a926fd43e57466b516bef7ad65528a82007d37d5a580f989319"
+      }
+    },
+    "guest/process/service.go": {
+      "Service.StreamProcessOutput": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "93245eccfe3831c9c736b9a70481b787eeb15743a39e55e777637ed4f01a6886"
+      },
+      "outputCursor.flush": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "c75afff92021426ff5e41ffd4820e5935aa7b46cbc038b197cf2f8e6d07d69d1"
+      },
+      "outputCursor.send": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "8df8d3995beb3815e70a58999e223e4e77a985dd2ba0eee649adaa1af7c67346"
+      }
     }
   }
 }

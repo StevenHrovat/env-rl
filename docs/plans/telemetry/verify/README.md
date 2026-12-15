@@ -1,20 +1,22 @@
 # Dafny models
 
-Hand-written [Dafny](https://dafny.org) models of the telemetry code's pure functions and of
-`SubstrateBackendDriver`'s warm-pool bookkeeping. They back the properties in
-[../properties.md](../properties.md). CI's `Dafny models` job runs them (`make ci-dafny` locally)
-and checks the results against this file. Dafny does not read the Python code. A second check,
-`make verify-dafny-drift`, fails when a function a model describes changes (see
-[Drift check](#drift-check)).
+Hand-written [Dafny](https://dafny.org) models of the telemetry code's pure functions, of
+`SubstrateBackendDriver`'s warm-pool bookkeeping, and of the loop that resumes a process's output
+stream in both clients. The first two back the properties in [../properties.md](../properties.md),
+the third the criteria of [resumable exec](../../resumable-exec/acceptance-criteria.md). CI's
+`Dafny models` job runs them (`make ci-dafny` locally) and checks the results against this file.
+Dafny does not read the Python code. A second check, `make verify-dafny-drift`, fails when a
+function a model describes changes (see [Drift check](#drift-check)).
 
 ## Models
 
-| File                        | Models                                                                                                                                                                                                                                                                                                                                       | Expected result        |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| `telemetry.dfy`             | `repo_family`'s reserved-name rename and `_bounded_family` (P-1 to P-3), `inject_metadata` (P-4 to P-7), `RunReport.add_phase` with the negative-duration clamp (P-8)                                                                                                                                                                        | 14 verified, 0 errors  |
-| `warm_pool.dfy`             | Warm-pool bookkeeping with one teardown that ends the driver. Module `WarmPool` is the design #221 ships; module `WarmPoolBefore` is the code before #221 (P-9 to P-11)                                                                                                                                                                      | 16 verified, 3 errors  |
-| `warm_pool_generations.dfy` | Teardowns that bump a generation (`_teardowns`) and do not end the driver, a warm claim in two steps, ghost current and stale reservations, and the generation each pooled actor entered in                                                                                                                                                  | 32 verified, 3 errors  |
-| `warm_pool_drain.dfy`       | #221's third review round and AC-15.8 to AC-15.10. Module `WarmPoolDrain`: `unwarm_pool` and a shrinking `resize_pool` that start a pool generation (`_pool_gens`), P-9, P-11 and DRAIN. Module `WarmPoolRunIds`: run ids, `reap(run)`, failed and cancelled deletes, `release`, a cancelled `warm_pool`, a cold `acquire` (ORPHAN, TRACKED) | 65 verified, 10 errors |
+| File                        | Models                                                                                                                                                                                                                                                                                                                                              | Expected result        |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `telemetry.dfy`             | `repo_family`'s reserved-name rename and `_bounded_family` (P-1 to P-3), `inject_metadata` (P-4 to P-7), `RunReport.add_phase` with the negative-duration clamp (P-8)                                                                                                                                                                               | 14 verified, 0 errors  |
+| `warm_pool.dfy`             | Warm-pool bookkeeping with one teardown that ends the driver. Module `WarmPool` is the design #221 ships; module `WarmPoolBefore` is the code before #221 (P-9 to P-11)                                                                                                                                                                             | 16 verified, 3 errors  |
+| `warm_pool_generations.dfy` | Teardowns that bump a generation (`_teardowns`) and do not end the driver, a warm claim in two steps, ghost current and stale reservations, and the generation each pooled actor entered in                                                                                                                                                         | 32 verified, 3 errors  |
+| `warm_pool_drain.dfy`       | #221's third review round and AC-15.8 to AC-15.10. Module `WarmPoolDrain`: `unwarm_pool` and a shrinking `resize_pool` that start a pool generation (`_pool_gens`), P-9, P-11 and DRAIN. Module `WarmPoolRunIds`: run ids, `reap(run)`, failed and cancelled deletes, `release`, a cancelled `warm_pool`, a cold `acquire` (ORPHAN, TRACKED)        | 65 verified, 10 errors |
+| `output_resume.dfy`         | The follow loop of `clients/go/follow.go` and `clients/python/src/ate_env_rl/follow.py` with the guest's `StreamProcessOutput` as the server: spools that only grow, messages lost when a stream breaks, reopens from the received offsets, the budget of 11 attempts and the window (RS-3, RS-10, RS-11, RS-13, RS-14, RS-18, RS-21, RS-23, RS-24) | 39 verified, 0 errors  |
 
 Each piece of code between two `await`s is one atomic action on a shared state. Proving that every
 action keeps the invariant proves it for every interleaving of any number of concurrent calls.
@@ -62,6 +64,24 @@ for AC-15.10: a cold `acquire` whose run was reaped during its create owns the a
 `WARM_POOL_RUN_ID`. `UnwarmRefillWitness`, `ResizeOverfillWitness` and `ReleaseOrphanWitness` verify
 concrete traces.
 
+In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
+(`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
+after any step with its sent and unread messages lost. The `...Safe` lemmas prove that each action
+keeps the invariant, which holds five properties:
+
+- WINDOW: the bytes the client kept on a stream are the spool's bytes from the first offset to the
+  request offset. No byte is lost, repeated or out of order.
+- COMPLETE: when the exit message arrives, the request offsets are at or past the ends of the
+  spools. `DoneHasAllOutput` concludes that the client kept each byte from the first offset on.
+- BUDGET: the count the code keeps and resets when an attempt ends equals the number of attempts in
+  a row that broke with no message. The loop fails at 11 and does not continue past 10
+  (`BudgetBounds`).
+- WAIT: the wait before a reopen stays between its two bounds.
+- RECEIVED: the byte count that a `ProcessLostError` reports is the number of bytes kept.
+
+`BreakBeforeReadWitness` verifies a concrete trace: a stream that breaks after the guest sent two
+bytes and before the client read them, then a reopen that delivers them once.
+
 ## Run
 
 ```bash
@@ -69,6 +89,7 @@ dafny verify telemetry.dfy                # 14 verified, 0 errors
 dafny verify warm_pool.dfy                # 16 verified, 3 errors, all in WarmPoolBefore
 dafny verify warm_pool_generations.dfy    # 32 verified, 3 errors: the three lemmas above
 dafny verify warm_pool_drain.dfy          # 65 verified, 10 errors: the ten lemmas above
+dafny verify output_resume.dfy            # 39 verified, 0 errors
 ```
 
 ## CI
@@ -128,6 +149,13 @@ entry too.
   last changed with #242. Since then the eight telemetry symbols did not change, 11 of the 19 listed
   `substrate.py` symbols changed and four are new, and the driver gained time-to-live state that no
   model covers.
+- `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.
+  Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
+  modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`
+  state. The window end is an input too, so the rule that a stream never ends before its response
+  headers is not covered. Offsets are unbounded: the clamp at `2**63 - 1` is not modelled. Waits
+  have no jitter. `ate-env-api` between the client and the guest only forwards messages. A message
+  with no bytes counts as progress, as in the code.
 - `telemetry.dfy` models the rename of the bare reserved names only. `main` escapes `other` or
   `unknown` followed by any number of `_repo` (`other_repo` becomes `other_repo_repo`), which keeps
   the mapping one-to-one; the model does not cover that step. It models parseable inputs only:
