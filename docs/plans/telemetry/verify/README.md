@@ -1,12 +1,13 @@
 # Dafny models
 
 Hand-written [Dafny](https://dafny.org) models of the telemetry code's pure functions, of
-`SubstrateBackendDriver`'s warm-pool bookkeeping, and of the loop that resumes a process's output
-stream in both clients. The first two back the properties in [../properties.md](../properties.md),
-the third the criteria of [resumable exec](../../resumable-exec/acceptance-criteria.md). CI's
-`Dafny models` job runs them (`make ci-dafny` locally) and checks the results against this file.
-Dafny does not read the Python code. A second check, `make verify-dafny-drift`, fails when a
-function a model describes changes (see [Drift check](#drift-check)).
+`SubstrateBackendDriver`'s warm-pool bookkeeping and time-to-live renewal state, and of the loop
+that resumes a process's output stream in both clients. The first two back the properties in
+[../properties.md](../properties.md), the third the criteria of
+[resumable exec](../../resumable-exec/acceptance-criteria.md). CI's `Dafny models` job runs them
+(`make ci-dafny` locally) and checks the results against this file. Dafny does not read the Python
+code. A second check, `make verify-dafny-drift`, fails when a function a model describes changes
+(see [Drift check](#drift-check)).
 
 ## Models
 
@@ -17,6 +18,7 @@ function a model describes changes (see [Drift check](#drift-check)).
 | `warm_pool_generations.dfy` | Teardowns that bump a generation (`_teardowns`) and do not end the driver, a warm claim in two steps, ghost current and stale reservations, and the generation each pooled actor entered in                                                                                                                                                         | 32 verified, 3 errors  |
 | `warm_pool_drain.dfy`       | #221's third review round and AC-15.8 to AC-15.10. Module `WarmPoolDrain`: `unwarm_pool` and a shrinking `resize_pool` that start a pool generation (`_pool_gens`), P-9, P-11 and DRAIN. Module `WarmPoolRunIds`: run ids, `reap(run)`, failed and cancelled deletes, `release`, a cancelled `warm_pool`, a cold `acquire` (ORPHAN, TRACKED)        | 65 verified, 10 errors |
 | `output_resume.dfy`         | The follow loop of `clients/go/follow.go` and `clients/python/src/ate_env_rl/follow.py` with the guest's `StreamProcessOutput` as the server: spools that only grow, messages lost when a stream breaks, reopens from the received offsets, the budget of 11 attempts and the window (RS-3, RS-10, RS-11, RS-13, RS-14, RS-18, RS-21, RS-23, RS-24) | 39 verified, 0 errors  |
+| `warm_pool_ttl.dfy`         | The time-to-live renewal state of #189 and #190: which actors `_TtlRenewalController` renews and in which state, across acquire, `warm_pool`, a warm claim, release, recycle, a failed delete, a reap and an expiry on the server, with each awaited controller call as a step that lands later (FL-41, FL-42, FL-45, FL-48)                        | 83 verified, 0 errors  |
 
 Each piece of code between two `await`s is one atomic action on a shared state. Proving that every
 action keeps the invariant proves it for every interleaving of any number of concurrent calls.
@@ -64,6 +66,23 @@ for AC-15.10: a cold `acquire` whose run was reaped during its create owns the a
 `WARM_POOL_RUN_ID`. `UnwarmRefillWitness`, `ResizeOverfillWitness` and `ReleaseOrphanWitness` verify
 concrete traces.
 
+In `warm_pool_ttl.dfy` the controller's table (`entries`) holds the renewed actors. A track, a
+restore, the removal for a teardown and the removal before a delete each land as a step of their
+own, with the `_ttl_reap_seq` and `_teardowns` the driver read before the await. `torn` is a ghost
+set: the actors a reap took in its snapshot, and the actors a call gave up because a teardown ran
+since the call started. The `...Safe` lemmas prove that each action keeps three properties:
+
+- STOPPED: a torn actor is renewed only while a removal for it is on its way. After the removal
+  lands it does not enter renewal again, by a track or restore in flight or after a failed delete.
+  `QuietMeansStopped` and `NoRestoreOfTorn` state the two consequences.
+- OWNED: a renewed actor is owned by the driver, is in a `warm_pool` or release call in flight, or
+  has a removal on its way.
+- STATE: a renewed actor in the pool, in a warm claim before its `get()` returns, or in a
+  `warm_pool` call is in state `pooled`.
+
+`LateTrackWitness` and `EarlyTrackWitness` verify the two orders of a track call and the removal of
+its run's reap.
+
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
 after any step with its sent and unread messages lost. The `...Safe` lemmas prove that each action
@@ -90,6 +109,7 @@ dafny verify warm_pool.dfy                # 16 verified, 3 errors, all in WarmPo
 dafny verify warm_pool_generations.dfy    # 32 verified, 3 errors: the three lemmas above
 dafny verify warm_pool_drain.dfy          # 65 verified, 10 errors: the ten lemmas above
 dafny verify output_resume.dfy            # 39 verified, 0 errors
+dafny verify warm_pool_ttl.dfy            # 83 verified, 0 errors
 ```
 
 ## CI
@@ -145,10 +165,18 @@ entry too.
   author and the reviewer.
 - The drift check sees only the listed symbols. A change in a helper that a listed function calls,
   or in new code that touches the same state, does not fail it.
-- The fingerprints were first recorded on 2026-12-15 with no new reading of the models. The models
-  last changed with #242. Since then the eight telemetry symbols did not change, 11 of the 19 listed
-  `substrate.py` symbols changed and four are new, and the driver gained time-to-live state that no
-  model covers.
+- The fingerprints were first recorded on 2026-12-15 with no new reading of the four models that
+  existed then. Those models last changed with #242. Since then the eight telemetry symbols did not
+  change, and 11 of the 19 `substrate.py` symbols they list changed and four are new.
+- `warm_pool_ttl.dfy` has no `close()`, no `unwarm_pool` or `resize_pool`, and only the `wait=True`
+  path of `warm_pool`. `set_state_nowait` and `remove_nowait` take effect at once, as on one event
+  loop. A removal that is on its way always lands: a background delete that never runs (no running
+  loop, or cancelled before its first step) is outside the model, and the code then keeps the actor
+  in renewal until the next reap or `close()`. A reap ends only after its removal landed: a reap
+  cancelled before that is outside the model. The handler of a `track_async` that raises, the
+  eviction of old run generations (`_MAX_TRACKED_RUN_TEARDOWN_GENS`) and the renewal schedule are
+  not modelled. `ReapSnapshot` joins the first lock hold of `_reap_internal` and the snapshot of
+  `_reap_actors`.
 - `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.
   Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
   modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`
