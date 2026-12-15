@@ -244,6 +244,18 @@
           "output_resume.dfy"
         ],
         "sha256": "5b11743dfdc53b046c6b4284d3d68468ce0015179dc1254b0805ef18be5dcada"
+      },
+      "_MAX_OFFSET": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "5b75cda8538cc0d7005e73ea4567989500220bf7d7ae513136606c5255a814e5"
+      },
+      "_OUTPUT_WINDOW_S": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "0f2406cb84c6a3bdebe01096cc29186920a2ce2574a7d82426f257e27400b385"
       }
     },
     "clients/go/follow.go": {
@@ -270,6 +282,12 @@
           "output_resume.dfy"
         ],
         "sha256": "a388f694dd6c0a926fd43e57466b516bef7ad65528a82007d37d5a580f989319"
+      },
+      "defaultOutputWindow": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "b773449c3d5f56183adff130e0fc9f037decb60340aac215e84abb09c7083248"
       }
     },
     "guest/process/service.go": {
@@ -290,6 +308,60 @@
           "output_resume.dfy"
         ],
         "sha256": "8df8d3995beb3815e70a58999e223e4e77a985dd2ba0eee649adaa1af7c67346"
+      }
+    },
+    "clients/go/client.go": {
+      "Client.pollBounds": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "abf7775fdf39071e3f0a6b2facea2379a4930c1ab08161a5662d99fc71241905"
+      }
+    },
+    "clients/go/env.go": {
+      "defaultPollMin": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "ffebca274da88457002ff2693ed9bec7ec977777cb338a557366a2cabbc6a5a7"
+      },
+      "defaultPollMax": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "68ac0ce8006b681d02b891054bcf0a9fb68b605fee22bde158bfa7ab48296542"
+      }
+    },
+    "guest/process/tracker.go": {
+      "ReadSpool": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "876ab8016dad1c958bbbb4c7626ead8eafade99f9723bbb862c0d2d89dd98d77"
+      },
+      "maxSpoolRead": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "08e3aaeb4229699c0a25a4d7f85089a04433dd02e8e171de99171124d3b0e704"
+      },
+      "Tracker.reap": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "41c3db26f47c5bea9e1fead587bd06aa15101f248f5189725f7dca894f787e63"
+      },
+      "Tracker.pruneExpired": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "4a32782bb9b89bc1872a1433f9ca2c4310541e4ea04cb53404c0c475bbae268a"
+      },
+      "Tracker.forget": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "ae791188681a7c3e0976d76c08524ba1c485e3346c4b08180364be53e1a3e942"
       }
     },
     "clients/python/src/ate_env_rl/backend/_ttl.py": {
