@@ -3,8 +3,9 @@
 Hand-written [Dafny](https://dafny.org) models of the telemetry code's pure functions and of
 `SubstrateBackendDriver`'s warm-pool bookkeeping. They back the properties in
 [../properties.md](../properties.md). CI's `Dafny models` job runs them (`make ci-dafny` locally)
-and checks the results against this file. Nothing ties them to the Python code: a change to
-`substrate.py` or `observability.py` does not fail a model.
+and checks the results against this file. Dafny does not read the Python code. A second check,
+`make verify-dafny-drift`, fails when a function a model describes changes (see
+[Drift check](#drift-check)).
 
 ## Models
 
@@ -91,10 +92,41 @@ To see a finding come back, revert its amendment in `telemetry.dfy` and run `daf
 - In `AddPhase`, replace the clamp with `var d := dur;`. The P-8 proof then fails on a negative
   duration.
 
+## Drift check
+
+[modelled-code.json](./modelled-code.json) lists the code each model describes. Each entry is a
+function, method or constant of a source file, the models that describe it, and a SHA-256
+fingerprint of its source. [hack/verify/dafny_drift.py](../../../../hack/verify/dafny_drift.py)
+(`make verify-dafny-drift`, in the Go CI job, no Dafny needed) fails when:
+
+- a listed symbol has a fingerprint other than the recorded one;
+- a listed file or symbol no longer exists;
+- an entry names no model, or a model that does not exist;
+- a `.dfy` file here is named by no entry.
+
+The fingerprint covers the symbol's source lines without comments, the docstring, blank lines and
+trailing whitespace. A change of only those keeps it. A change of layout does not.
+
+When the check fails on a changed symbol:
+
+1. Read the models the message names against the new code.
+2. Change the model, and this file, when the behavior the model describes changed.
+3. Run `hack/verify/dafny_drift.py --update` and commit the manifest with the code change.
+
+A new model needs entries for the code it describes. Code that a model starts to describe needs an
+entry too.
+
 ## Limits
 
-- The models are hand-written from reading the code. A code change can make them stale without any
-  check failing.
+- The models are hand-written from reading the code. The drift check shows that modelled code
+  changed. It does not show that the model still agrees with the code: that is a reading by the
+  author and the reviewer.
+- The drift check sees only the listed symbols. A change in a helper that a listed function calls,
+  or in new code that touches the same state, does not fail it.
+- The fingerprints were first recorded on 2026-12-15 with no new reading of the models. The models
+  last changed with #242. Since then the eight telemetry symbols did not change, 11 of the 19 listed
+  `substrate.py` symbols changed and four are new, and the driver gained time-to-live state that no
+  model covers.
 - `telemetry.dfy` models the rename of the bare reserved names only. `main` escapes `other` or
   `unknown` followed by any number of `_repo` (`other_repo` becomes `other_repo_repo`), which keeps
   the mapping one-to-one; the model does not cover that step. It models parseable inputs only:
