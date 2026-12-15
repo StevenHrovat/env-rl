@@ -59,6 +59,56 @@ class Driver:
 '''
 
 
+GO_SOURCE = """\
+package env
+
+import "fmt"
+
+const (
+\t// attempts is the budget.
+\tattempts = 11
+\twindow   = 4 * time.Minute
+\tlong     = "a" +
+\t\t"b"
+)
+
+const single = 3
+
+var errEnded = errors.New("env: ended // not a comment")
+
+type output struct {
+\tstdout bytes.Buffer
+}
+
+// follow reads the output.
+func (p *Process) follow(ctx context.Context) error {
+\t// a comment
+\tfor {
+\t\tif err := p.step(); err != nil { /* inline */
+\t\t\treturn fmt.Errorf("%w // text", err)
+\t\t}
+
+\t}
+}
+
+func (c outputCursor) flush() error { return nil }
+
+func addOffset(off int64, n int) int64 {
+\treturn off + int64(n)
+}
+
+func generic[T any](v T) T {
+\treturn v
+}
+"""
+
+
+def go_digest(source: str, qualname: str) -> str:
+    got = dafny_drift.go_fingerprint(source, qualname)
+    assert got is not None, qualname
+    return got
+
+
 def digest(source: str, qualname: str) -> str:
     node = dafny_drift.find_symbol(ast.parse(source), qualname)
     assert node is not None, qualname
@@ -109,6 +159,67 @@ class Fingerprint(unittest.TestCase):
         a = 'def f():\n    return "# one"\n'
         b = 'def f():\n    return "# two"\n'
         self.assertNotEqual(digest(a, "f"), digest(b, "f"))
+
+
+class GoFingerprint(unittest.TestCase):
+    NAMES = (
+        "attempts",
+        "window",
+        "long",
+        "single",
+        "errEnded",
+        "output",
+        "Process.follow",
+        "outputCursor.flush",
+        "addOffset",
+        "generic",
+    )
+
+    def test_finds_each_kind_of_declaration(self):
+        self.assertEqual(tuple(dafny_drift.go_symbols(GO_SOURCE)), self.NAMES)
+        for name in ("follow", "Process.step", "missing", "fmt"):
+            self.assertIsNone(dafny_drift.go_fingerprint(GO_SOURCE, name), name)
+
+    def test_spans(self):
+        lines = GO_SOURCE.splitlines()
+        spans = dafny_drift.go_symbols(GO_SOURCE)
+        text = {name: lines[a : b + 1] for name, (a, b) in spans.items()}
+        self.assertEqual(text["attempts"], ["\tattempts = 11"])
+        self.assertEqual(text["long"], ['\tlong     = "a" +', '\t\t"b"'])
+        self.assertEqual(text["output"][-1], "}")
+        self.assertEqual(text["Process.follow"][0][:25], "func (p *Process) follow(")
+        self.assertEqual(text["Process.follow"][-1], "}")
+        self.assertEqual(text["outputCursor.flush"], ["func (c outputCursor) flush() error { return nil }"])
+
+    def test_comments_and_blank_lines_keep_it(self):
+        edited = (
+            GO_SOURCE.replace("// a comment", "// another comment\n\t// and a line")
+            .replace("/* inline */", "/* other */")
+            .replace("\t\t}\n\n\t}", "\t\t}\n\t}")
+            .replace("// follow reads the output.", "// follow follows.")
+            .replace("\tattempts = 11", "\tattempts = 11 // eleven")
+        )
+        self.assertNotEqual(edited, GO_SOURCE)
+        for name in self.NAMES:
+            self.assertEqual(go_digest(edited, name), go_digest(GO_SOURCE, name), name)
+
+    def test_code_changes_change_it(self):
+        for old, new, name in (
+            ("attempts = 11", "attempts = 12", "attempts"),
+            ('"b"', '"c"', "long"),
+            ("single = 3", "single = 4", "single"),
+            ("// not a comment", "// still not a comment", "errEnded"),
+            ("%w // text", "%w // other", "Process.follow"),
+            ("p.step()", "p.next()", "Process.follow"),
+            ("return nil }", "return io.EOF }", "outputCursor.flush"),
+            ("off + int64(n)", "off - int64(n)", "addOffset"),
+            ("stdout bytes.Buffer", "stdout, stderr bytes.Buffer", "output"),
+        ):
+            edited = GO_SOURCE.replace(old, new)
+            self.assertNotEqual(go_digest(edited, name), go_digest(GO_SOURCE, name), new)
+            for other in self.NAMES:
+                if other != name:
+                    self.assertEqual(go_digest(edited, other), go_digest(GO_SOURCE, other), (new, other))
 
 
 class Check(unittest.TestCase):
@@ -174,6 +285,34 @@ class Check(unittest.TestCase):
             rc, _, err = self.run_main(*args)
             self.assertEqual(rc, 1, args)
             self.assertIn("Driver.step not found (renamed or removed); modelled by a.dfy, b.dfy", err)
+
+    def test_go_file(self):
+        (self.root / "pkg" / "code.go").write_text(GO_SOURCE)
+        manifest = json.loads(self.manifest.read_text())
+        manifest["files"]["pkg/code.go"] = {
+            "Process.follow": {"models": ["a.dfy"]},
+            "attempts": {"models": ["b.dfy"]},
+        }
+        self.manifest.write_text(json.dumps(manifest))
+        self.assertEqual(self.run_main()[0], 1)
+        self.assertEqual(self.run_main("--update")[0], 0)
+        self.assertEqual(self.run_main(), (0, "Checked 4 modelled symbols in modelled-code.json.\n", ""))
+        (self.root / "pkg" / "code.go").write_text(GO_SOURCE.replace("p.step()", "p.next()"))
+        rc, _, err = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("pkg/code.go: Process.follow changed; modelled by a.dfy", err)
+        self.assertNotIn("attempts", err)
+        (self.root / "pkg" / "code.go").write_text(GO_SOURCE.replace("follow(", "follow2("))
+        self.assertIn("Process.follow not found", self.run_main()[2])
+
+    def test_other_file_types_fail(self):
+        (self.root / "pkg" / "code.rs").write_text("fn main() {}\n")
+        manifest = json.loads(self.manifest.read_text())
+        manifest["files"]["pkg/code.rs"] = {"main": {"models": ["a.dfy"]}}
+        self.manifest.write_text(json.dumps(manifest))
+        rc, _, err = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("pkg/code.rs: only .py and .go files can be listed", err)
 
     def test_missing_file_fails(self):
         self.code.unlink()

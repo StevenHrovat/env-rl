@@ -95,9 +95,10 @@ To see a finding come back, revert its amendment in `telemetry.dfy` and run `daf
 ## Drift check
 
 [modelled-code.json](./modelled-code.json) lists the code each model describes. Each entry is a
-function, method or constant of a source file, the models that describe it, and a SHA-256
-fingerprint of its source. [hack/verify/dafny_drift.py](../../../../hack/verify/dafny_drift.py)
-(`make verify-dafny-drift`, in the Go CI job, no Dafny needed) fails when:
+function, method or constant of a Python or Go source file, the models that describe it, and a
+SHA-256 fingerprint of its source.
+[hack/verify/dafny_drift.py](../../../../hack/verify/dafny_drift.py) (`make verify-dafny-drift`, in
+the Go CI job, no Dafny needed) fails when:
 
 - a listed symbol has a fingerprint other than the recorded one;
 - a listed file or symbol no longer exists;

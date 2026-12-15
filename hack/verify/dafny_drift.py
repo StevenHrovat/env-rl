@@ -36,6 +36,12 @@ The fingerprint is the SHA-256 of the symbol's source lines with comments,
 the docstring, blank lines and trailing whitespace removed. A change of only
 those keeps it. A change of layout (a wrapped line) does not.
 
+A Python symbol is `f`, `CONST`, `Class.method` or `Class.CONST`. A Go symbol
+is a top-level `f`, `Type.method` (the receiver's type without `*`), or a
+constant, variable or type, alone or in a `const (`, `var (` or `type (`
+group. Go files are read as gofmt leaves them: a top-level declaration starts
+in column 0 and its closing brace or parenthesis is alone in column 0.
+
 Standard library only, and no Dafny: the Go CI job runs it
 (`make verify-dafny-drift`).
 
@@ -49,6 +55,7 @@ import ast
 import hashlib
 import io
 import json
+import re
 import sys
 import tokenize
 from pathlib import Path
@@ -82,6 +89,11 @@ def find_symbol(tree: ast.Module, qualname: str) -> ast.stmt | None:
     return found
 
 
+def _digest(lines: list[str]) -> str:
+    kept = [line.rstrip() for line in lines]
+    return hashlib.sha256("\n".join(line for line in kept if line).encode()).hexdigest()
+
+
 def fingerprint(source: str, node: ast.stmt) -> str:
     """SHA-256 of the node's lines without comments, docstring and blank lines."""
     first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
@@ -102,10 +114,101 @@ def fingerprint(source: str, node: ast.stmt) -> str:
         line = lines[no - 1]
         if no in comments:
             line = line[: comments[no]]
-        line = line.rstrip()
-        if line:
-            kept.append(line)
-    return hashlib.sha256("\n".join(kept).encode()).hexdigest()
+        kept.append(line)
+    return _digest(kept)
+
+
+_GO_FUNC = re.compile(r"^func (?:\((?:\w+ )?\*?(\w+)(?:\[[^\]]*\])?\) )?(\w+)")
+_GO_DECL = re.compile(r"^(?:const|var|type) (\w+)")
+_GO_GROUP = re.compile(r"^(?:const|var|type) \($")
+_GO_MEMBER = re.compile(r"^\t(\w+)")
+
+
+def go_symbols(source: str) -> dict[str, tuple[int, int]]:
+    """The 0-based first and last line of each top-level Go declaration."""
+    lines = source.splitlines()
+    found: dict[str, tuple[int, int]] = {}
+
+    def block_end(i: int) -> int:
+        # A declaration that opens a block on its first line ends at the
+        # closer that gofmt puts alone in column 0.
+        line = lines[i].rstrip()
+        if not line.endswith(("{", "(")):
+            return i
+        closer = "}" if line.endswith("{") else ")"
+        j = i + 1
+        while j < len(lines) and not lines[j].startswith(closer):
+            j += 1
+        return min(j, len(lines) - 1)
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if m := _GO_FUNC.match(line):
+            end = block_end(i)
+            found[f"{m.group(1)}.{m.group(2)}" if m.group(1) else m.group(2)] = (i, end)
+            i = end + 1
+        elif _GO_GROUP.match(line):
+            end = block_end(i)
+            j = i + 1
+            while j < end:
+                m = _GO_MEMBER.match(lines[j])
+                k = j + 1
+                if m:
+                    # A member runs to the next line at one tab that starts a
+                    # name, a comment or nothing.
+                    while k < end and (lines[k].startswith("\t\t") or lines[k][:2] in ("\t}", "\t)")):
+                        k += 1
+                    found[m.group(1)] = (j, k - 1)
+                j = k
+            i = end + 1
+        elif m := _GO_DECL.match(line):
+            end = block_end(i)
+            found[m.group(1)] = (i, end)
+            i = end + 1
+        else:
+            i += 1
+    return found
+
+
+def _strip_go_comments(text: str) -> str:
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" and c != "`" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def go_fingerprint(source: str, qualname: str) -> str | None:
+    """SHA-256 of a Go declaration's lines without comments and blank lines."""
+    span = go_symbols(source).get(qualname)
+    if span is None:
+        return None
+    text = "\n".join(source.splitlines()[span[0] : span[1] + 1])
+    return _digest(_strip_go_comments(text).splitlines())
+
+
+def symbol_fingerprint(rel: str, source: str, qualname: str) -> str | None:
+    """The fingerprint of `qualname` in the file `rel`, None when it is not there."""
+    if rel.endswith(".go"):
+        return go_fingerprint(source, qualname)
+    node = find_symbol(ast.parse(source, filename=rel), qualname)
+    return None if node is None else fingerprint(source, node)
 
 
 def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
@@ -121,8 +224,10 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
         if not path.is_file():
             problems.append(f"{rel}: listed in {manifest_path.name}, does not exist")
             continue
+        if path.suffix not in (".py", ".go"):
+            problems.append(f"{rel}: only .py and .go files can be listed")
+            continue
         source = path.read_text()
-        tree = ast.parse(source, filename=rel)
         for qualname, entry in symbols.items():
             models = entry.get("models") or []
             if not models:
@@ -131,13 +236,12 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
                 used_models.add(model)
                 if not (model_dir / model).is_file():
                     problems.append(f"{rel}: {qualname} names {model}, which does not exist")
-            node = find_symbol(tree, qualname)
-            if node is None:
+            digest = symbol_fingerprint(rel, source, qualname)
+            if digest is None:
                 problems.append(
                     f"{rel}: {qualname} not found (renamed or removed); modelled by {', '.join(models)}"
                 )
                 continue
-            digest = fingerprint(source, node)
             if update:
                 entry["sha256"] = digest
             elif entry.get("sha256") != digest:
