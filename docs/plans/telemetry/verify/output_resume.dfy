@@ -19,7 +19,7 @@
 // (guest/process/service.go) as the server.
 //
 // Spec: ../../resumable-exec/acceptance-criteria.md (RS-3, RS-10, RS-11,
-// RS-13, RS-14, RS-18, RS-21, RS-23, RS-24).
+// RS-13, RS-14, RS-18, RS-21, RS-23, RS-24, RS-38).
 //
 // The state has three parts. The guest holds one spool per stream, which only
 // grows and stops at the process's exit. An open attempt has the server's
@@ -29,17 +29,27 @@
 // the messages on the wire are then lost. Proving that every action keeps the
 // invariant proves it for every order of writes, sends, receives and breaks.
 //
+// `history` is a ghost list of the attempts that ended, each with how it
+// ended and whether it delivered a message. BUDGET, WAIT and RESUMES compare
+// what the code keeps with functions of that list.
+//
 //   WINDOW    the bytes the client kept on a stream are the spool's bytes from
 //             the first offset to the request offset: no byte is lost,
 //             repeated or out of order, whatever breaks
 //   COMPLETE  when the client has the exit message, the request offsets are
 //             at or past the ends of the spools: with WINDOW, it kept every
-//             byte from the first offset on
-//   BUDGET    the count the code keeps equals the number of attempts in a row
-//             that ended with a resumable failure and no message, with no
-//             window end between them. The follow fails when it reaches 11
-//             and never continues past 10
-//   WAIT      the wait before a reopen stays between the two bounds
+//             byte from the first offset on. The follow then returns, however
+//             the attempt ends
+//   BUDGET    the count the code keeps equals the number of attempts at the
+//             end of the history that broke with no message. A message or a
+//             window end starts the count again. The follow fails when the
+//             count reaches 11 and never continues past 10
+//   WAIT      the wait is the lower bound after a window end, and after a
+//             break it is twice the wait before it (the lower bound when the
+//             attempt delivered a message), up to the upper bound
+//   RESUMES   the resume count is the number of breaks after which the follow
+//             opened again: a window end and the break that ends the budget
+//             do not count
 //   RECEIVED  the byte count a ProcessLostError reports is the bytes kept
 
 module OutputResume {
@@ -52,22 +62,26 @@ module OutputResume {
     curOut: nat,          // the guest's outputCursor.stdout
     curErr: nat,          // the guest's outputCursor.stderr
     wire: seq<Msg>,       // sent by the guest, not yet received by the client
-    progress: bool        // the attempt delivered a message
+    progress: bool,       // the attempt delivered a message
+    exit: bool            // the client has the exit message (out.exit is set)
   )
 
   datatype Option<T> = None | Some(v: T)
 
   datatype Status =
     | Following           // the loop runs
-    | Done                // the exit message arrived
+    | Done                // the follow returned with the exit message
     | Stopped             // an unresumable failure, a closed channel or the caller's cancel
     | OutOfBudget         // ATTEMPTS attempts in a row delivered nothing
 
-  // How an attempt ends without the exit message.
+  // How an attempt ends.
   datatype End =
     | Broken              // a resumable status, or EOF before the exit message
     | Window              // the client ended the stream at its window
     | Unresumable
+
+  // An attempt that ended without the exit message.
+  datatype Ended = Ended(end: End, progress: bool)
 
   const ATTEMPTS: nat := 11   // outputAttempts, _OUTPUT_ATTEMPTS
 
@@ -88,8 +102,39 @@ module OutputResume {
     status: Status,
     minWait: nat,
     maxWait: nat,
-    ghost dry: nat        // BUDGET's count: attempts in a row that broke with no message
+    ghost history: seq<Ended>
   )
+
+  // ------------------------------------------------- the spec of the counters
+  // BUDGET: the attempts at the end of the history that broke with no message.
+  function TrailingDry(h: seq<Ended>): nat {
+    if h == [] then 0
+    else if h[|h| - 1].end.Broken? && !h[|h| - 1].progress then 1 + TrailingDry(h[..|h| - 1])
+    else 0
+  }
+
+  // RESUMES: the breaks after which the follow opened again.
+  function Reopens(h: seq<Ended>): nat {
+    if h == [] then 0
+    else Reopens(h[..|h| - 1])
+         + (if h[|h| - 1].end.Broken? && TrailingDry(h) < ATTEMPTS then 1 else 0)
+  }
+
+  function Twice(w: nat, maxWait: nat): nat {
+    if w * 2 <= maxWait then w * 2 else maxWait
+  }
+
+  // WAIT: the wait before the reopen after the next break with no message.
+  function WaitAfter(h: seq<Ended>, minWait: nat, maxWait: nat): nat {
+    if h == [] then minWait
+    else
+      var last := h[|h| - 1];
+      match last.end
+      case Window => minWait
+      case Unresumable => WaitAfter(h[..|h| - 1], minWait, maxWait)
+      case Broken =>
+        Twice(if last.progress then minWait else WaitAfter(h[..|h| - 1], minWait, maxWait), maxWait)
+  }
 
   // The bytes of one stream in a sequence of messages, in order.
   function Bytes(wire: seq<Msg>, stdout: bool): seq<Byte> {
@@ -117,23 +162,28 @@ module OutputResume {
     got == [] || (from + |got| <= |spool| && got == spool[from..from + |got|])
   }
 
+  // COMPLETE's condition on the offsets.
+  ghost predicate AtEnd(s: State) {
+    s.exited && s.offOut >= |s.spoolOut| && s.offErr >= |s.spoolErr|
+  }
+
   ghost predicate Inv(s: State) {
-    && 0 < s.minWait <= s.wait <= s.maxWait                               // WAIT
+    && 0 < s.minWait <= s.maxWait
     && s.offOut == s.start + |s.out| && Covers(s.out, s.spoolOut, s.start) // WINDOW
     && s.offErr == s.start + |s.err| && Covers(s.err, s.spoolErr, s.start)
     && s.received == |s.out| + |s.err|                                    // RECEIVED
-    && (s.status.Done? ==>                                                // COMPLETE
-          s.exited && s.offOut >= |s.spoolOut| && s.offErr >= |s.spoolErr|)
-    && s.dry <= ATTEMPTS                                                  // BUDGET
-    && (s.status.Following? ==> s.failed < ATTEMPTS && s.failed <= s.resumes)
-    && (s.status.OutOfBudget? ==> s.failed == ATTEMPTS == s.dry)
-    && (s.status.Following? && s.att.None? ==> s.failed == s.dry)
+    && (s.status.Done? ==> AtEnd(s))                                      // COMPLETE
+    && s.resumes == Reopens(s.history)                                    // RESUMES
+    && (s.status.Following? ==>
+          && s.failed < ATTEMPTS
+          && s.wait == WaitAfter(s.history, s.minWait, s.maxWait)         // WAIT
+          // BUDGET. The code resets `failed` when the attempt ends, the spec
+          // at the message.
+          && (s.att.None? || !s.att.v.progress ==> s.failed == TrailingDry(s.history)))
+    && (s.status.OutOfBudget? ==> s.failed == ATTEMPTS == TrailingDry(s.history))
     && (!s.status.Following? ==> s.att.None?)
     && (s.att.Some? ==>
           var a := s.att.v;
-          // The code resets `failed` when the attempt ends. BUDGET's count
-          // resets at the message.
-          && (if a.progress then s.dry == 0 else s.dry == s.failed)
           // What is on the wire continues what the client kept.
           && a.curOut == s.offOut + |Bytes(a.wire, true)|
           && Covers(Bytes(a.wire, true), s.spoolOut, s.offOut)
@@ -141,14 +191,15 @@ module OutputResume {
           && Covers(Bytes(a.wire, false), s.spoolErr, s.offErr)
           && ExitLast(a.wire)
           && (!NoExit(a.wire) ==>
-                s.exited && a.curOut >= |s.spoolOut| && a.curErr >= |s.spoolErr|))
+                s.exited && a.curOut >= |s.spoolOut| && a.curErr >= |s.spoolErr|)
+          && (a.exit ==> a.wire == [] && a.progress && AtEnd(s)))
   }
 
   ghost predicate Init(s: State) {
     && s.att.None? && s.status.Following?
     && s.offOut == s.start == s.offErr
     && s.out == [] && s.err == [] && s.received == 0
-    && s.failed == 0 && s.dry == 0 && s.resumes == 0
+    && s.failed == 0 && s.resumes == 0 && s.history == []
     && 0 < s.minWait == s.wait <= s.maxWait
   }
 
@@ -170,13 +221,14 @@ module OutputResume {
   function Open(s: State): State
     requires s.status.Following? && s.att.None?
   {
-    s.(att := Some(Attempt(s.offOut, s.offErr, [], false)))
+    s.(att := Some(Attempt(s.offOut, s.offErr, [], false, false)))
   }
 
-  // outputCursor.send: the next bytes of one spool after the cursor. An
-  // offset past the end of the spool (Wait opens at the maximum) sends nothing.
+  // outputCursor.send: the next bytes of one spool after the cursor. It sends
+  // no message with no bytes. An offset past the end of the spool (Wait opens
+  // at the maximum) sends nothing.
   function Send(s: State, n: nat, stdout: bool): State
-    requires s.att.Some? && NoExit(s.att.v.wire) && n > 0
+    requires s.att.Some? && NoExit(s.att.v.wire) && !s.att.v.exit && n > 0
     requires if stdout then s.att.v.curOut + n <= |s.spoolOut| else s.att.v.curErr + n <= |s.spoolErr|
   {
     var a := s.att.v;
@@ -191,7 +243,7 @@ module OutputResume {
   // The exit message: only after the process exited and both cursors reached
   // the ends of their spools.
   function SendExit(s: State): State
-    requires s.att.Some? && NoExit(s.att.v.wire) && s.exited
+    requires s.att.Some? && NoExit(s.att.v.wire) && !s.att.v.exit && s.exited
     requires s.att.v.curOut >= |s.spoolOut| && s.att.v.curErr >= |s.spoolErr|
   {
     s.(att := Some(s.att.v.(wire := s.att.v.wire + [Exit])))
@@ -199,9 +251,9 @@ module OutputResume {
 
   // ------------------------------------------------------------- the client
   // on_msg / the onMsg closure: keep the bytes and move the request offset.
-  // The exit message ends the follow.
+  // After the exit message the client reads no more.
   function Recv(s: State): State
-    requires s.att.Some? && s.att.v.wire != []
+    requires s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
   {
     var a := s.att.v;
     var m := a.wire[0];
@@ -209,35 +261,39 @@ module OutputResume {
     match m
     case Stdout(d) =>
       s.(att := Some(rest), out := s.out + d, offOut := s.offOut + |d|,
-         received := s.received + |d|, dry := 0)
+         received := s.received + |d|)
     case Stderr(d) =>
       s.(att := Some(rest), err := s.err + d, offErr := s.offErr + |d|,
-         received := s.received + |d|, dry := 0)
+         received := s.received + |d|)
     case Exit =>
-      s.(att := None, status := Done, dry := 0)
+      s.(att := Some(rest.(exit := true)))
   }
 
-  // The attempt ends with no exit message, and what is on the wire is lost.
-  // The body of the loop after the attempt returns, up to the next open.
+  // The attempt ends, and what is on the wire is lost. The body of the loop
+  // after the attempt returns, up to the next open. The loop looks at the
+  // exit message first: with it the follow returns, whatever `e` is (a
+  // failure of the stream after the exit message, RS-13 and RS-23).
   function EndAttempt(s: State, e: End): State
     requires s.att.Some?
   {
     var a := s.att.v;
-    match e
-    case Window =>
-      s.(att := None, failed := 0, wait := s.minWait, dry := 0)
-    case Unresumable =>
-      s.(att := None, status := Stopped)
-    case Broken =>
-      var failed := if a.progress then 0 else s.failed + 1;
-      var wait := if a.progress then s.minWait else s.wait;
-      var dry := if a.progress then 0 else s.dry + 1;
-      if failed >= ATTEMPTS then
-        s.(att := None, failed := failed, wait := wait, dry := dry, status := OutOfBudget)
-      else
-        // Sleep `wait`, then double it up to the bound.
-        s.(att := None, failed := failed, dry := dry, resumes := s.resumes + 1,
-           wait := if wait * 2 <= s.maxWait then wait * 2 else s.maxWait)
+    if a.exit then s.(att := None, status := Done)
+    else
+      var h := s.history + [Ended(e, a.progress)];
+      match e
+      case Window =>
+        s.(att := None, failed := 0, wait := s.minWait, history := h)
+      case Unresumable =>
+        s.(att := None, status := Stopped, history := h)
+      case Broken =>
+        var failed := if a.progress then 0 else s.failed + 1;
+        var wait := if a.progress then s.minWait else s.wait;
+        if failed >= ATTEMPTS then
+          s.(att := None, failed := failed, wait := wait, status := OutOfBudget, history := h)
+        else
+          // Sleep `wait`, then double it up to the bound.
+          s.(att := None, failed := failed, resumes := s.resumes + 1, history := h,
+             wait := if wait * 2 <= s.maxWait then wait * 2 else s.maxWait)
   }
 
   // The caller's cancel, or a closed channel, during a backoff.
@@ -292,6 +348,14 @@ module OutputResume {
     }
   }
 
+  // WAIT's function stays between the bounds.
+  lemma WaitInBounds(h: seq<Ended>, minWait: nat, maxWait: nat)
+    requires 0 < minWait <= maxWait
+    ensures minWait <= WaitAfter(h, minWait, maxWait) <= maxWait
+  {
+    if h != [] { WaitInBounds(h[..|h| - 1], minWait, maxWait); }
+  }
+
   // ------------------------------------------- the proof: every action is safe
   lemma InitSafe(s: State)
     requires Init(s)
@@ -314,7 +378,7 @@ module OutputResume {
   {}
 
   lemma SendSafe(s: State, n: nat, stdout: bool)
-    requires Inv(s) && s.att.Some? && NoExit(s.att.v.wire) && n > 0
+    requires Inv(s) && s.att.Some? && NoExit(s.att.v.wire) && !s.att.v.exit && n > 0
     requires if stdout then s.att.v.curOut + n <= |s.spoolOut| else s.att.v.curErr + n <= |s.spoolErr|
     ensures Inv(Send(s, n, stdout))
   {
@@ -331,7 +395,7 @@ module OutputResume {
   }
 
   lemma SendExitSafe(s: State)
-    requires Inv(s) && s.att.Some? && NoExit(s.att.v.wire) && s.exited
+    requires Inv(s) && s.att.Some? && NoExit(s.att.v.wire) && !s.att.v.exit && s.exited
     requires s.att.v.curOut >= |s.spoolOut| && s.att.v.curErr >= |s.spoolErr|
     ensures Inv(SendExit(s))
   {
@@ -342,7 +406,7 @@ module OutputResume {
   }
 
   lemma RecvSafe(s: State)
-    requires Inv(s) && s.att.Some? && s.att.v.wire != []
+    requires Inv(s) && s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
     ensures Inv(Recv(s))
   {
     var a := s.att.v;
@@ -374,7 +438,14 @@ module OutputResume {
   lemma EndAttemptSafe(s: State, e: End)
     requires Inv(s) && s.att.Some?
     ensures Inv(EndAttempt(s, e))
-  {}
+  {
+    var a := s.att.v;
+    if !a.exit {
+      var h := s.history + [Ended(e, a.progress)];
+      assert h[..|h| - 1] == s.history;
+      WaitInBounds(s.history, s.minWait, s.maxWait);
+    }
+  }
 
   lemma CancelSafe(s: State)
     requires Inv(s) && s.status.Following? && s.att.None?
@@ -392,24 +463,45 @@ module OutputResume {
     ensures s.start >= |s.spoolErr| ==> s.err == []
   {}
 
-  // BUDGET: the loop never runs on after ATTEMPTS - 1 dry attempts in a row,
-  // and a message brings the count back to zero.
-  lemma BudgetBounds(s: State, e: End)
-    requires Inv(s) && s.att.Some?
-    ensures EndAttempt(s, e).status.Following? ==> EndAttempt(s, e).dry < ATTEMPTS
-    ensures e.Broken? && !s.att.v.progress && s.dry == ATTEMPTS - 1 ==>
-              EndAttempt(s, e).status.OutOfBudget?
-    ensures s.att.v.wire != [] && Recv(s).status.Following? ==> Recv(s).dry == 0
+  // RS-13, RS-23: with the exit message the follow returns, however the
+  // attempt ends, and the counters do not change.
+  lemma ExitThenAnyEndIsDone(s: State, e: End)
+    requires Inv(s) && s.att.Some? && s.att.v.exit
+    ensures EndAttempt(s, e).status.Done?
+    ensures EndAttempt(s, e).resumes == s.resumes && EndAttempt(s, e).history == s.history
   {}
 
-  // ------------------------------------- a concrete trace (this verifies)
+  // BUDGET: the loop never runs on after ATTEMPTS - 1 dry attempts in a row,
+  // the next dry break ends it, and it opens no further attempt.
+  lemma BudgetBounds(s: State, e: End)
+    requires Inv(s) && s.att.Some?
+    ensures EndAttempt(s, e).status.Following? ==> TrailingDry(EndAttempt(s, e).history) < ATTEMPTS
+    ensures e.Broken? && !s.att.v.progress && TrailingDry(s.history) == ATTEMPTS - 1 ==>
+              EndAttempt(s, e).status.OutOfBudget? && EndAttempt(s, e).resumes == s.resumes
+  {
+    EndAttemptSafe(s, e);
+  }
+
+  // WAIT: the wait is always between the bounds.
+  lemma WaitBounds(s: State)
+    requires Inv(s) && s.status.Following?
+    ensures s.minWait <= s.wait <= s.maxWait
+  {
+    WaitInBounds(s.history, s.minWait, s.maxWait);
+  }
+
+  // ------------------------------------ concrete traces (these verify)
+  function Fresh(start: nat): State {
+    State([], [], false, None, start, start, start, [], [], 0, 0, 50, 0, Following, 50, 2000, [])
+  }
+
   // The process writes "ab". The guest sends both bytes, the stream breaks
   // before the client reads them, and the client reopens from offset 0. The
   // second attempt delivers "ab" and the exit message. The client has "ab"
   // once, and one resume.
   lemma BreakBeforeReadWitness()
   {
-    var s0 := State([], [], false, None, 0, 0, 0, [], [], 0, 0, 50, 0, Following, 50, 2000, 0);
+    var s0 := Fresh(0);
     assert Init(s0);
     var s1 := ProcessExit(Write(s0, [7, 8], true));
     var s2 := Send(Open(s1), 2, true);
@@ -421,6 +513,81 @@ module OutputResume {
     var s5 := Recv(s4);
     assert s5.out == [7, 8] && s5.offOut == 2 && s5.att.v.wire == [];
     var s6 := Recv(SendExit(s5));
-    assert s6.status.Done? && s6.out == [7, 8] && s6.resumes == 1;
+    assert s6.att.v.exit && s6.status.Following?;
+    var s7 := EndAttempt(s6, Unresumable);
+    assert s7.status.Done? && s7.out == [7, 8] && s7.resumes == 1;
   }
+
+  // Wait and Kill follow from an offset past the end of both spools. The
+  // guest sends no bytes, also for stderr, and then the exit message.
+  lemma WaitFromPastTheEndWitness()
+  {
+    var s0 := Fresh(1000);
+    var s1 := ProcessExit(Write(Write(s0, [1], true), [2, 3], false));
+    assert s1.spoolErr == [2, 3] && s1.spoolOut == [1];
+    var s2 := SendExit(Open(s1));
+    assert s2.att.v.wire == [] + [Exit] == [Exit];
+    var s3 := EndAttempt(Recv(s2), Broken);
+    assert s3.status.Done? && s3.out == [] && s3.err == [] && s3.received == 0 && s3.resumes == 0;
+  }
+
+  // The guest sends the exit message and the stream breaks before the client
+  // reads it. The follow goes on: it counts the break and opens again.
+  lemma LostExitWitness()
+  {
+    var s0 := Fresh(0);
+    var s1 := SendExit(Open(ProcessExit(s0)));
+    var s2 := EndAttempt(s1, Broken);
+    assert s2.status.Following? && s2.failed == 1 && s2.resumes == 1;
+    var s3 := SendExit(Open(s2));
+    assert s3.att.v.wire == [] + [Exit] == [Exit];
+    var s4 := EndAttempt(Recv(s3), Window);
+    assert s4.status.Done? && s4.resumes == 1;
+  }
+
+  // A break after a message and a window end both start the count and the
+  // wait again, and a window end is no resume. Stderr bytes are kept too.
+  lemma ResetWitness()
+  {
+    var s0 := Fresh(0);
+    var s1 := Write(s0, [9], false);
+    assert s1.spoolErr == [9] && s1.spoolErr[0..1] == [9];
+    var s2 := EndAttempt(Open(s1), Broken);
+    var s3 := EndAttempt(Open(s2), Broken);
+    assert s3.failed == 2 && s3.wait == 200 && s3.resumes == 2;
+    var s4 := Send(Open(s3), 1, false);
+    assert s4.att.v.wire == [] + [Stderr([9])] == [Stderr([9])];
+    var s5 := EndAttempt(Recv(s4), Broken);
+    assert s5.err == [9] && s5.offErr == 1 && s5.failed == 0 && s5.wait == 100 && s5.resumes == 3;
+    var s6 := EndAttempt(Open(s5), Broken);
+    assert s6.failed == 1 && s6.wait == 200 && s6.resumes == 4;
+    var s7 := EndAttempt(Open(s6), Window);
+    assert s7.failed == 0 && s7.wait == 50 && s7.resumes == 4 && s7.status.Following?;
+    var s8 := EndAttempt(Open(s7), Unresumable);
+    assert s8.status.Stopped? && s8.resumes == 4;
+    assert Cancel(s7).status.Stopped?;
+  }
+
+  // The wait doubles from 50 up to the bound of 2000 and stays there.
+  lemma WaitCapWitness()
+  {
+    var s0 := Fresh(0);
+    var s1 := EndAttempt(Open(s0), Broken);
+    var s2 := EndAttempt(Open(s1), Broken);
+    var s3 := EndAttempt(Open(s2), Broken);
+    var s4 := EndAttempt(Open(s3), Broken);
+    var s5 := EndAttempt(Open(s4), Broken);
+    var s6 := EndAttempt(Open(s5), Broken);
+    var s7 := EndAttempt(Open(s6), Broken);
+    assert s5.wait == 1600 && s6.wait == 2000 && s7.wait == 2000 && s7.failed == 7;
+  }
+
+  // Dry breaks from any state of the loop: the tenth leaves it running, the
+  // eleventh ends it with ten resumes more than before the first.
+  lemma EleventhDryBreakEndsIt(s: State)
+    requires Inv(s) && s.status.Following? && s.att.None? && s.failed == 10
+    ensures EndAttempt(Open(s), Broken).status.OutOfBudget?
+    ensures EndAttempt(Open(s), Broken).failed == ATTEMPTS
+    ensures EndAttempt(Open(s), Broken).resumes == s.resumes
+  {}
 }
