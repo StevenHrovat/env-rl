@@ -496,7 +496,7 @@ Conventions:
 - Command: `make ci-dafny` (the `.#dafny` devShell runs `hack/verify/dafny.py`).
 - Expected: `telemetry.dfy` 14 verified, 0 errors; `warm_pool.dfy` 16 verified, 3 errors;
   `warm_pool_generations.dfy` 32 verified, 3 errors; `warm_pool_drain.dfy` 65 verified, 10 errors;
-  `output_resume.dfy` 54 verified, 0 errors; the failing lemmas are the ones the README's table
+  `output_resume.dfy` 67 verified, 0 errors; the failing lemmas are the ones the README's table
   lists; the script prints `All 5 Dafny models match docs/plans/telemetry/verify/README.md.`
 - Status: pass. CI's `Dafny models` job runs the check with the pinned nixpkgs' Dafny 4.11.0.
   Changing a README count, making a listed lemma verify, or adding an unlisted `.dfy` file each
