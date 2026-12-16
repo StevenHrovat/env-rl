@@ -695,8 +695,55 @@ module OutputResume {
     assert s5.wait == 1600 && s6.wait == 2000 && s7.wait == 2000 && s7.failed == 7;
   }
 
-  // Dry breaks from any state of the loop: the tenth leaves it running, the
-  // eleventh ends it with ten resumes more than before the first.
+  // One attempt that opens and breaks with no message.
+  function DryBreak(s: State): State
+    requires s.status.Following? && s.att.None?
+  {
+    EndAttempt(Open(s), Broken)
+  }
+
+  // `n` dry breaks in a row, while the budget allows them.
+  function DryBreaks(s: State, n: nat): State
+    requires s.status.Following? && s.att.None? && s.failed + n < ATTEMPTS
+    ensures DryBreaks(s, n).status.Following? && DryBreaks(s, n).att.None?
+    ensures DryBreaks(s, n).failed == s.failed + n
+    ensures DryBreaks(s, n).resumes == s.resumes + n
+    decreases n
+  {
+    if n == 0 then s else DryBreaks(DryBreak(s), n - 1)
+  }
+
+  lemma DryBreaksSafe(s: State, n: nat)
+    requires Inv(s) && s.status.Following? && s.att.None? && s.failed + n < ATTEMPTS
+    ensures Inv(DryBreaks(s, n))
+    decreases n
+  {
+    if n > 0 {
+      OpenSafe(s);
+      EndAttemptSafe(Open(s), Broken);
+      DryBreaksSafe(DryBreak(s), n - 1);
+    }
+  }
+
+  // Dry breaks from the start of the loop, or from any state with a count of
+  // zero: each of the first ten leaves the loop running and adds one resume,
+  // and the eleventh ends it. The follow fails with ten resumes more than
+  // before the first break.
+  lemma ElevenDryBreaksEndIt(s: State)
+    requires Inv(s) && s.status.Following? && s.att.None? && s.failed == 0
+    ensures forall n: nat :: n <= 10 ==>
+              DryBreaks(s, n).status.Following? && DryBreaks(s, n).failed == n
+              && DryBreaks(s, n).resumes == s.resumes + n
+    ensures Inv(DryBreaks(s, 10))
+    ensures DryBreak(DryBreaks(s, 10)).status.OutOfBudget?
+    ensures DryBreak(DryBreaks(s, 10)).failed == ATTEMPTS
+    ensures DryBreak(DryBreaks(s, 10)).resumes == s.resumes + 10
+  {
+    DryBreaksSafe(s, 10);
+  }
+
+  // The last step alone, from any state of the loop with a count of ten: the
+  // next dry break ends the follow and adds no resume.
   lemma EleventhDryBreakEndsIt(s: State)
     requires Inv(s) && s.status.Following? && s.att.None? && s.failed == 10
     ensures EndAttempt(Open(s), Broken).status.OutOfBudget?
