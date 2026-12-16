@@ -655,7 +655,12 @@ class Check(unittest.TestCase):
         symbols = self.symbols()
         symbols["LIMIT"] = "a.dfy"
         self.write_manifest(symbols)
-        self.assertIn("pkg/code.py: LIMIT is not an object", self.run_main()[2])
+        before = self.manifest.read_text()
+        for args in ((), ("--update",)):
+            rc, out, err = self.run_main(*args)
+            self.assertEqual((rc, out), (1, ""), args)
+            self.assertIn("pkg/code.py: LIMIT is not an object", err)
+        self.assertEqual(self.manifest.read_text(), before)
 
     def test_a_key_that_is_there_twice_fails(self):
         entry = json.dumps(self.symbols()["LIMIT"])
