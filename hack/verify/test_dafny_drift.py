@@ -322,6 +322,23 @@ class GoFingerprint(unittest.TestCase):
         self.assertNotEqual(edited, GO_SOURCE)
         self.assertEqual(go_decls(edited), self.base)
 
+    def test_a_line_break_that_adds_a_token_changes_it(self):
+        # A limit the README states: the scanner adds `;`, a wrapped list needs a last `,`.
+        for folded, on_lines, name in (
+            ("func f() int { return 1 }", "func f() int {\n\treturn 1\n}", "f"),
+            ("type S struct { a int }", "type S struct {\n\ta int\n}", "S"),
+            ("var v = g(1, 2)", "var v = g(\n\t1,\n\t2,\n)", "v"),
+        ):
+            a, b = go_decls(f"package p\n\n{folded}\n"), go_decls(f"package p\n\n{on_lines}\n")
+            self.assertNotEqual(a[name], b[name], folded)
+        a, b = go_decls("package p\n\nvar v = g(1, 2)\n"), go_decls("package p\n\nvar v = g(1,\n\t2)\n")
+        self.assertEqual(a, b)
+
+    def test_a_directive_is_a_comment(self):
+        # A limit the README states.
+        source = 'package p\n\nimport _ "embed"\n\n//go:embed a.txt\nvar text string\n'
+        self.assertEqual(go_decls(source), go_decls(source.replace("a.txt", "b.txt")))
+
     def test_a_code_change_changes_only_its_declaration(self):
         for old, new, names in (
             ("attempts = 11", "attempts = 12", ["attempts"]),

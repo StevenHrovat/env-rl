@@ -20,7 +20,13 @@
 // `*` and type arguments), and a constant, variable or type has its own name.
 //
 // The fingerprint is the SHA-256 of the declaration's tokens, one per line.
-// Comments and layout are not tokens, so a change of only those keeps it.
+// Comments, blank lines and indentation are not tokens, so a change of only
+// those keeps it. A line break is not a token either, but the scanner adds a
+// semicolon at a line end that can end a statement, and a wrapped list needs
+// a last comma. Thus `func f() int { return 1 }` and its
+// form on three lines differ, and `a +` with the operand on the next line
+// does not. A directive (`//go:embed a.txt`, `//go:build linux`) is a
+// comment: a change of it keeps the fingerprint.
 // A name in a `const (`, `var (` or `type (` group has the tokens of its own
 // specification, after the keyword. A specification with more than one name
 // (`a, b = 1, 2`) gives each name the same fingerprint. In a constant group

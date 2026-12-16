@@ -43,8 +43,12 @@ A change of layout (a wrapped line) does not.
 A Go symbol is a top-level `f`, `Type.method` (the receiver's type without
 `*`), or a constant, variable or type, alone or in a group.
 hack/verify/godecls reads Go files with go/parser and gives the SHA-256 of
-the declaration's tokens, thus comments and layout keep it. A member of a
-constant group that uses iota has the fingerprint of the full group.
+the declaration's tokens, thus comments, blank lines and indentation keep it.
+A line break changes it where Go adds a semicolon or the wrap needs a last
+comma: `func f() int { return 1 }` and its form on three lines differ. A
+directive (`//go:embed`) is a comment, thus a change of it keeps the
+fingerprint. A member of a constant group that uses iota or leaves out a
+value has the fingerprint of the full group.
 
 Standard library only, and no Dafny: the Go CI job runs it
 (`make verify-dafny-drift`). A manifest that lists a Go file needs `go`.
