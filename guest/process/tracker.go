@@ -185,8 +185,8 @@ func (p *ProcessState) Exited() bool {
 	return p.State == ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED
 }
 
-// Done returns a channel closed once the process has exited and its output
-// has been flushed to the log spool.
+// Done returns a channel closed once the process has exited, its exit is
+// recorded and its output is complete in the log spool.
 func (p *ProcessState) Done() <-chan struct{} { return p.done }
 
 // reapWaitTimeout bounds how long Signal, WriteInput and Resize wait for reap
@@ -283,6 +283,11 @@ type Tracker struct {
 	processes       map[string]*ProcessState
 	activeProcesses int
 	stopPruner      chan struct{}
+
+	// outputGrace is how long reap waits for the output pipes of an exited
+	// process to reach end of file before it records the exit:
+	// outputExitGrace, except in a test that holds reap there.
+	outputGrace time.Duration
 }
 
 // NewTracker creates a new process Tracker.
@@ -295,9 +300,10 @@ func NewTracker(cfg TrackerConfig) (*Tracker, error) {
 	}
 
 	t := &Tracker{
-		config:     cfg,
-		processes:  make(map[string]*ProcessState),
-		stopPruner: make(chan struct{}),
+		config:      cfg,
+		processes:   make(map[string]*ProcessState),
+		stopPruner:  make(chan struct{}),
+		outputGrace: outputExitGrace,
 	}
 	go t.prunerLoop()
 	return t, nil
@@ -422,6 +428,18 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 		}
 	}
 	var ttySlave *os.File
+	// Without a PTY, the process writes to two pipes that the tracker owns,
+	// and copiers move them into the spool. outW and errW are the write ends,
+	// closed here once the process holds its own copies.
+	var outW, errW *os.File
+	var copiers []*outputCopier
+	closeAll := func(files ...*os.File) {
+		for _, f := range files {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}
 	if opts.TTY != nil {
 		ptmx, slave, err := openPTY(opts.TTY.Rows, opts.TTY.Cols)
 		if err != nil {
@@ -439,18 +457,39 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 		cmd.Stderr = ttySlave
 		cmd.SysProcAttr = ptySysProcAttr()
 	} else {
-		// Wrap output writers with byte limiters to prevent disk fill-up and
-		// wake output streamers on every write.
-		cmd.Stdout = &cappedWriter{w: stdoutFile, limit: t.config.MaxLogBytes, onWrite: state.output.notify}
-		cmd.Stderr = &cappedWriter{w: stderrFile, limit: t.config.MaxLogBytes, onWrite: state.output.notify}
+		// The tracker makes the output pipes itself, and does not hand
+		// os/exec an io.Writer: with a writer, cmd.Wait returns only when
+		// every holder of the pipe closed it, so a descendant that outlives
+		// the process would keep its exit from being recorded (#43).
+		outR, w, err := os.Pipe()
+		if err != nil {
+			closeAll(stdoutFile, stderrFile)
+			t.decrementActive()
+			return nil, fmt.Errorf("opening stdout pipe: %w", err)
+		}
+		outW = w
+		errR, w, err := os.Pipe()
+		if err != nil {
+			closeAll(outR, outW, stdoutFile, stderrFile)
+			t.decrementActive()
+			return nil, fmt.Errorf("opening stderr pipe: %w", err)
+		}
+		errW = w
+		cmd.Stdout = outW
+		cmd.Stderr = errW
+		// Wrap the spool writers with byte limiters to prevent disk fill-up
+		// and wake output streamers on every write.
+		copiers = []*outputCopier{
+			newOutputCopier(outR, &cappedWriter{w: stdoutFile, limit: t.config.MaxLogBytes, onWrite: state.output.notify}),
+			newOutputCopier(errR, &cappedWriter{w: stderrFile, limit: t.config.MaxLogBytes, onWrite: state.output.notify}),
+		}
 		// Give the process its own group so signals reach the whole tree.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 		if opts.Stdin {
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
-				stdoutFile.Close()
-				stderrFile.Close()
+				closeAll(outR, outW, errR, errW, stdoutFile, stderrFile)
 				t.decrementActive()
 				return nil, fmt.Errorf("opening stdin pipe: %w", err)
 			}
@@ -466,10 +505,20 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 		if state.ptmx != nil {
 			_ = state.ptmx.Close()
 		}
+		closeAll(outW, errW)
+		for _, c := range copiers {
+			_ = c.r.Close()
+		}
 		stdoutFile.Close()
 		stderrFile.Close()
 		t.decrementActive()
 		return nil, fmt.Errorf("starting process: %w", err)
+	}
+	// The process holds its own copies of the write ends. Close these, so
+	// the copiers reach EOF when the last holder closes its copy.
+	closeAll(outW, errW)
+	for _, c := range copiers {
+		go c.run()
 	}
 	if ttySlave != nil {
 		// Close the parent's copy of the slave PTY so master reads observe
@@ -497,7 +546,7 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 	t.processes[processID] = state
 	t.mu.Unlock()
 
-	go t.reap(state, cmd, stdoutFile, stderrFile)
+	go t.reap(state, cmd, stdoutFile, stderrFile, copiers)
 	return state, nil
 }
 
@@ -517,17 +566,24 @@ func copyPTY(ptmx *os.File, dst io.Writer, done chan<- struct{}) {
 	}
 }
 
-// reap waits for the process to exit, records its exit status, and flushes
-// the output spool before signalling waiters.
-func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File) {
-	_ = cmd.Wait() // Wait also closes the stdin pipe, if any.
+// reap waits for the process to exit, brings its output into the spool,
+// releases its concurrency slot, records its exit and syncs the spool.
+//
+// The exit waits for a descendant that still holds the output for
+// outputGrace at most, and not for the spool sync (#43). What such a
+// descendant writes after that is dropped, as it is for a PTY: the spool
+// does not change once the exit is recorded.
+func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File, copiers []*outputCopier) {
+	// Wait returns once the process is reaped: the output goes through the
+	// tracker's own pipes or a PTY, so os/exec has no copier to wait for.
+	// Wait also closes the stdin pipe, if any.
+	_ = cmd.Wait()
 	finishedAt := time.Now()
 	// Stop the timeout as soon as the process is reaped. A timer that fires
-	// during the PTY drain and the spool sync below would SIGKILL the
-	// process group after the process ended, and set timedOut, which turns
-	// a process that another signal killed into a "timeout" exit class.
-	// state.timer is set before this goroutine starts, so reading it here
-	// needs no lock.
+	// during the waits below would SIGKILL the process group after the
+	// process ended, and set timedOut, which turns a process that another
+	// signal killed into a "timeout" exit class. state.timer is set before
+	// this goroutine starts, so reading it here needs no lock.
 	if state.timer != nil {
 		state.timer.Stop()
 	}
@@ -535,7 +591,7 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	if state.ptyDone != nil {
 		select {
 		case <-state.ptyDone:
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(outputDrainFallback):
 			// A descendant still holds the slave open. Closing the master
 			// ends copyPTY's read; output the descendant writes later is lost.
 		}
@@ -548,13 +604,32 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 		state.stdinMu.Unlock()
 		<-state.ptyDone
 	}
-
-	// Wait returned only after the stdout/stderr copiers finished, so the
-	// spool is complete once synced.
-	_ = stdoutFile.Sync()
-	_ = stderrFile.Sync()
-	_ = stdoutFile.Close()
-	_ = stderrFile.Close()
+	if len(copiers) > 0 {
+		// Output of the process can still be on its way through a child
+		// that ends right after it: the reader of a process substitution
+		// (exec > >(tee log) 2>&1) writes what the process wrote. Give the
+		// pipes outputGrace to reach end of file, which they do at once
+		// when no descendant holds them. A descendant that lives longer
+		// does not delay the exit past the grace.
+		grace, cancel := context.WithTimeout(context.Background(), t.outputGrace)
+		for _, c := range copiers {
+			select {
+			case <-c.done:
+			case <-grace.Done():
+			}
+		}
+		cancel()
+		// Then bring what the pipes hold now into the spool, so a reader
+		// that sees the exit also sees all output up to this point, and
+		// close the spool to the copiers: a reader that sees the exit can
+		// take the spool as complete.
+		for _, c := range copiers {
+			c.drain()
+		}
+		for _, c := range copiers {
+			c.detach()
+		}
+	}
 
 	// Release the concurrency slot before the exit becomes observable.
 	// Invariant: a process a caller has observed as PROCESS_STATE_EXITED
@@ -586,6 +661,16 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 
 	close(state.done)
 	state.output.notify()
+
+	// The spool is complete: copyPTY ended, or the copiers are detached. A
+	// reader does not need the sync: it reads the spool through the same
+	// file system. A descendant that still holds the pipes keeps its two
+	// copiers and their read ends, which drop what it writes, until it
+	// closes them. No slot and no timeout bounds those.
+	_ = stdoutFile.Sync()
+	_ = stderrFile.Sync()
+	_ = stdoutFile.Close()
+	_ = stderrFile.Close()
 }
 
 // exitClassOf classifies a reaped process for TrackerConfig.OnExit.
@@ -684,10 +769,10 @@ func (t *Tracker) Signal(ctx context.Context, processID string, sig syscall.Sign
 	case err == nil:
 		return ErrExited
 	case errors.Is(err, errReapWaitTimeout):
-		// reap has not recorded the exit, for example because a descendant
-		// outside the group still holds the output. Nothing is left to
-		// signal, and GetProcess still reports the process as running, so
-		// this is not an exit either (WF-14).
+		// reap has not recorded the exit: it still waits for the output of
+		// the process, up to outputGrace, or drains it into the spool.
+		// Nothing is left to signal, and GetProcess still reports the
+		// process as running, so this is not an exit either (WF-14).
 		return nil
 	default:
 		return err
@@ -737,8 +822,8 @@ func (t *Tracker) WriteInput(ctx context.Context, processID string, data []byte)
 	case err == nil:
 		return n, ErrExited
 	case errors.Is(err, errReapWaitTimeout):
-		// reap has not recorded an exit: the process runs, or a descendant
-		// still holds its output. Its stdin takes no input either way, and
+		// reap has not recorded an exit: the process runs, or reap still
+		// waits for its output. Its stdin takes no input either way, and
 		// later writes fail at once instead of waiting again.
 		state.stdinMu.Lock()
 		state.stdinClosed = true

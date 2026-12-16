@@ -580,6 +580,11 @@ info = await server.kill()                     # SIGKILL + wait; idempotent
 Signals and stdin need a running process; once it has exited they raise
 `ProcessExitedError`. `write_input()` on a process started without
 `stdin=True`, or after `close=True`, raises `FailedPreconditionError`.
+A process counts as exited when the command itself has ended, also while a
+child it left in the background (`server &`) still runs. Once the exit is
+reported, a signal, `kill()` and the timeout of the command no longer reach
+that child: to stop it, run a command that kills it. The guest drops what
+the child writes to the stdout or stderr of the command after that.
 
 ### Read and write files
 

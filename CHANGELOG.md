@@ -603,6 +603,20 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-guest` reports the exit of a process when the process itself has
+  ended, and no longer waits for a child that still holds its stdout or
+  stderr (`server &` with no redirection). Before, `StreamProcessOutput` and
+  `shell` returned only when that child ended or the timeout killed it, and
+  the process kept its concurrency slot until then. Now the guest waits for
+  the output for at most 250 ms after the exit, which covers a short-lived
+  child such as the reader of `exec > >(tee log) 2>&1`. It drops what a
+  child writes to that stdout or stderr later: redirect the output of a
+  background service to a file. Once the exit is reported, the timeout of
+  the command is stopped and `SignalProcess` returns `FailedPrecondition`,
+  so neither kills such a child: run a command that kills it. A PTY process
+  is unchanged. Environments get this with a guest image from this release;
+  a golden snapshot keeps the guest it was baked with (`WF-22` to `WF-24`,
+  #43).
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
