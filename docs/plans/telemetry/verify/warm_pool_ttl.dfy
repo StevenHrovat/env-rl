@@ -837,6 +837,13 @@ module WarmPoolTtl {
     assert DelOk(s, a, s.deleting[a]);
   }
 
+  // A background delete never restores (`background` in _delete_unpooled):
+  // when it fails, no call goes out, also with no teardown since its start.
+  lemma BackgroundDeleteNeverRestores(s: State, a: Actor)
+    requires a in s.deleting && s.deleting[a].landed && !s.deleting[a].restore
+    ensures DeleteFail(s, a).tracks == s.tracks
+  {}
+
   // The same for a release whose delete fails.
   lemma NoRestoreOfTornRelease(s: State, a: Actor)
     requires Inv(s) && a in s.releasing && s.releasing[a].landed && a in s.torn
@@ -919,7 +926,8 @@ module WarmPoolTtl {
 
   // A delete of actor 5 fails. With no teardown since its start the entry
   // goes back, with no run (the actor is now under WARM_POOL_RUN_ID). With
-  // the reap of run 1 in between, no restore goes out.
+  // the reap of run 1 in between, no restore goes out. A background delete
+  // that fails restores nothing, also with no teardown.
   lemma FailedDeleteWitness()
   {
     var op := TrackOp(5, Held, Some(1), 0);
@@ -939,6 +947,12 @@ module WarmPoolTtl {
     var s6 := ReapRemovalLands(s5, 1);
     var s7 := DeleteFail(s6, 5);
     assert s7.tracks == {} && 5 !in s7.entries;
+
+    var b3 := DeleteStart(s2, 5, false);
+    var b4 := DeleteRemove(b3, 5);
+    assert b4.deleting[5].removed == Some(Entry(Held, Some(1))) && MayPool(b4, b4.deleting[5].t);
+    var b5 := DeleteFail(b4, 5);
+    assert b5.tracks == {} && 5 !in b5.entries && b5.owned[5] == WARM;
   }
 
   // The same for a release whose delete fails: the entry goes back for run

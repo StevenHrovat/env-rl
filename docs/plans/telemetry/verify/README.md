@@ -78,6 +78,8 @@ keeps three properties:
 - STOPPED: a torn actor is renewed only while a removal for it is on its way. After the removal
   lands it does not enter renewal again, by a track or restore in flight or after a failed delete.
   `QuietMeansStopped`, `NoRestoreOfTorn` and `NoRestoreOfTornRelease` state the consequences.
+  `BackgroundDeleteNeverRestores`: a background delete that fails sends no restore, also with no
+  teardown since its start.
 - OWNED: a renewed actor is owned by the driver, is in a `warm_pool` or release call in flight, or
   has a removal on its way.
 - STATE: a renewed actor in the pool, in a warm claim before its `get()` returns, or in a
