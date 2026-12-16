@@ -343,3 +343,19 @@ Program.
 
 [docs/support.md](./docs/support.md) says which paths the maintainers keep compatible; `examples/`
 is not one of them.
+
+## Contributing
+
+This project is licensed under the [Apache 2.0 License](./LICENSE).
+
+We welcome contributions! Please see [docs/contributing.md](./docs/contributing.md) for more
+information.
+
+We follow [Google's Open Source Community Guidelines](https://opensource.google/conduct/).
+
+## Disclaimer
+
+This is not an officially supported Google product.
+
+This project is not eligible for the
+[Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security).
