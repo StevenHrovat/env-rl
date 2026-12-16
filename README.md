@@ -343,11 +343,3 @@ Program.
 
 [docs/support.md](./docs/support.md) says which paths the maintainers keep compatible; `examples/`
 is not one of them.
-
-## Origin
-
-This repository started in October 2026 from
-[agent-substrate/env](https://github.com/agent-substrate/env) with its git history, its pull
-requests (recreated here with an `[env#N]` title prefix) and its open issues. The components keep
-the `ate-env`, `ate-env-api`, and `ate-env-guest` names, the `ate_env_rl` Python package, the
-`ateenv.v1alpha` API, and the `github.com/agent-substrate/env` Go module path.
