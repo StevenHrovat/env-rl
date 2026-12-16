@@ -1,11 +1,11 @@
-# sandboxenv-rl
+# Env-RL
 
 > [!WARNING]
 > This is an alpha API and is likely to change until v1.0 is released.
 
 ## Overview
 
-`sandboxenv-rl` provides remote, stateful sandboxed execution environments for reinforcement
+Env-RL provides remote, stateful sandboxed execution environments for reinforcement
 learning (RL) trainers, evaluation harnesses, and agent frameworks on
 [Agent Substrate](https://github.com/agent-substrate/substrate). Callers create and drive fleets
 of sandboxes over gRPC, HTTP/MCP, or the Python and Go SDKs with no direct Kubernetes management.

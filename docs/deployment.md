@@ -1,6 +1,6 @@
 # Deployment guide
 
-How to deploy `sandboxenv-rl` on a cluster that runs
+How to deploy Env-RL on a cluster that runs
 [Agent Substrate](https://github.com/agent-substrate/substrate), step by step. The
 [quickstart](../README.md#get-started) is the short form of steps 1 and 2.
 
@@ -28,7 +28,7 @@ against and tested in CI on Substrate
 [`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0)
 ([`b34fbee7`](https://github.com/agent-substrate/substrate/commit/b34fbee742906494b5eb4f1f36987176bf8770a4),
 2026-11-05, Go module `go.ate.dev/substrate`, currently tracking `release-1.0`; we do not promise
-to always track stable Substrate versions, so cross-check each sandboxenv-rl release's notes).
+to always track stable Substrate versions, so cross-check each Env-RL release's notes).
 Deployed clusters running Substrate at or after
 [`48f5744c`](https://github.com/agent-substrate/substrate/commit/48f5744c) (2026-10-22) are
 supported: that commit moved the Kubernetes CRDs (`WorkerPool`, `SandboxConfig`) from

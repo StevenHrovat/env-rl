@@ -109,11 +109,11 @@ CI_RUNNER=docker make ci
 ## Developing against a local Substrate checkout
 
 When making cross-repository changes across
-[Agent Substrate](https://github.com/agent-substrate/substrate) and `sandboxenv-rl`, use Go
+[Agent Substrate](https://github.com/agent-substrate/substrate) and Env-RL, use Go
 workspaces (`go.work`) to link the checkouts:
 
 ```bash
-# Initialize a Go workspace linking sandboxenv-rl and your local Substrate clone
+# Initialize a Go workspace linking Env-RL and your local Substrate clone
 go work init . ../substrate
 
 # Or add Substrate to an existing workspace
