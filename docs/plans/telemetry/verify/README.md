@@ -136,16 +136,25 @@ the Go CI job, no Dafny needed) fails when:
 - a listed symbol has a fingerprint other than the recorded one;
 - a listed file or symbol no longer exists;
 - an entry names no model, or a model that does not exist;
-- a `.dfy` file here is named by no entry.
+- a `.dfy` file here is named by no entry;
+- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory.
 
-The fingerprint covers the symbol's source lines without comments, the docstring, blank lines and
-trailing whitespace. A change of only those keeps it. A change of layout does not.
+For Python, the fingerprint covers the symbol's source lines without comments, docstrings, blank
+lines and trailing whitespace. A change of only those keeps it. A change of layout does not.
+
+For Go, [hack/verify/godecls](../../../../hack/verify/godecls/main.go) reads the file with
+`go/parser` and the fingerprint covers the tokens of the declaration. Comments and layout are not
+tokens, thus a change of only those keeps it. Each name of a declaration with more than one name
+(`a, b = 1, 2`) has the same fingerprint. In a constant group that uses `iota` or leaves out a
+value, each member has the fingerprint of the full group, because its value depends on the members
+before it. A manifest that lists a Go file needs `go` on `PATH`.
 
 When the check fails on a changed symbol:
 
 1. Read the models the message names against the new code.
 2. Change the model, and this file, when the behavior the model describes changed.
 3. Run `hack/verify/dafny_drift.py --update` and commit the manifest with the code change.
+   `--update` writes nothing while one of the other failures remains.
 
 A new model needs entries for the code it describes. Code that a model starts to describe needs an
 entry too.
@@ -158,7 +167,7 @@ entry too.
 - The drift check sees only the listed symbols. A change in a helper that a listed function calls,
   or in new code that touches the same state, does not fail it.
 - The fingerprints were first recorded on 2026-12-15 with no new reading of the models. The models
-  last changed with #242. Since then the eight telemetry symbols did not change, 11 of the 19 listed
+  last changed with #242. Since then the ten telemetry symbols did not change, 11 of the 19 listed
   `substrate.py` symbols changed and four are new, and the driver gained time-to-live state that no
   model covers.
 - `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.

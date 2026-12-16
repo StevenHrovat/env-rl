@@ -503,14 +503,19 @@ Conventions:
   fails it (checked locally on copies of the directory).
 - 20.2: a CI step fails when a function, method or constant that
   [verify/modelled-code.json](./verify/modelled-code.json) lists for a model has a source
-  fingerprint other than the recorded one, when a listed file or symbol no longer exists, or when a
-  `.dfy` file is named by no entry. A change of only comments, docstrings or blank lines passes.
+  fingerprint other than the recorded one, when a listed file or symbol no longer exists, when a
+  `.dfy` file is named by no entry, or when the manifest has a key twice or an entry that names no
+  `.dfy` file of the directory. A change of only comments, docstrings or blank lines passes. Go
+  declarations are read with `go/parser` (`hack/verify/godecls`).
 - Command: `make verify-dafny-drift` (`hack/verify/test_dafny_drift.py`, then
   `hack/verify/dafny_drift.py`).
-- Expected: `Checked 49 modelled symbols in modelled-code.json.`
+- Expected: `Checked 51 modelled symbols in modelled-code.json.`
 - Status: pass. The Go CI job runs it. Tests: `test_changed_symbol_fails_and_names_its_models`,
   `test_removed_symbol_fails_also_with_update`, `test_missing_file_fails`,
-  `test_model_with_no_entry_fails`, `test_comments_docstring_and_blank_lines_keep_it`.
+  `test_model_with_no_entry_fails`, `test_comments_docstring_and_blank_lines_keep_it`,
+  `test_update_writes_nothing_when_a_problem_remains`,
+  `test_models_must_be_a_list_of_bare_dfy_names`, `test_a_key_that_is_there_twice_fails`,
+  `test_a_code_change_changes_only_its_declaration` (Go).
 
 ## AC-21: Grade latency comes only from an explicit phase
 

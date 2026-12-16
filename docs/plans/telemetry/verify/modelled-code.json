@@ -7,11 +7,23 @@
         ],
         "sha256": "bc9184b9f6bbaeb7c95f0915751ee68ae1b9a697d99f979a1f97da4dc501c0f6"
       },
-      "_RESERVED_FAMILIES": {
+      "_FAMILY_RE": {
         "models": [
           "telemetry.dfy"
         ],
-        "sha256": "7c9eb230b15fb09cbf4bae3227b981ae67943f99a45c307f5e0b9b9c4979f30a"
+        "sha256": "8b05cc91c55513acd2deae34b00791d3f77a27935f9242be8d116b53f227c89a"
+      },
+      "_ARCH_MARKERS": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "c7272337e45b2b0ebefb1c6fd644050ba79fadc7fc4ce7d94f86b1cdd75a4d4b"
+      },
+      "_ESCAPED_FAMILY_RE": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "1a794371b8fcb4a0167542a8b7e02eb6a206d73efc1128c7e3cf0f70a525b518"
       },
       "_bounded_family": {
         "models": [
@@ -94,7 +106,8 @@
       },
       "SubstrateBackendDriver._count_teardown": {
         "models": [
-          "warm_pool_generations.dfy"
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy"
         ],
         "sha256": "311e6749f8f47446b31a10f0c5f1d001a26dcaef9dd5c7cb2e3917d24e583974"
       },
@@ -221,31 +234,31 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "4723522705061bb0486db323a90c5e524c3357ab1a2632fa74d96e7da5573788"
+        "sha256": "48dcf9125b4064be01e4bc8473fd83400f7369c1e7554cff94af9f43c728b730"
       },
       "Process.followOutput": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "d35ae6be95dc8f37f3fafe1c9bef129ff8af985c44e2a3a41b0aea91e2345432"
+        "sha256": "e105edd47476c3d798fb0afcd9a7745ea5a2a7748b2ab14cd924880b769c1ca3"
       },
       "Process.outputAttempt": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "f29935b559b276be2c2965df0c242784436e519b7ecb9e898278993532f4c665"
+        "sha256": "68153b48c170530d7976e0ef46bf062da465a141110e6a22f156dd55982f5d4b"
       },
       "addOffset": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "a388f694dd6c0a926fd43e57466b516bef7ad65528a82007d37d5a580f989319"
+        "sha256": "193fb170858d8f3001d13f16c3f01855fa948c72e13e3d056dc66c2c5c359cd6"
       },
       "defaultOutputWindow": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "b773449c3d5f56183adff130e0fc9f037decb60340aac215e84abb09c7083248"
+        "sha256": "175fe8c1a885984985910d3190394e9e03a9db2773539d209ee574906a79711e"
       }
     },
     "guest/process/service.go": {
@@ -253,19 +266,19 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "93245eccfe3831c9c736b9a70481b787eeb15743a39e55e777637ed4f01a6886"
+        "sha256": "344d1fe1f48eb967478ce6e378df752c1d8f5bc8790277f0767c77226866e7c0"
       },
       "outputCursor.flush": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "c75afff92021426ff5e41ffd4820e5935aa7b46cbc038b197cf2f8e6d07d69d1"
+        "sha256": "67e5fc05ef14b2dc5b26ba099554681d02392d181cf31ee5449522823eb0a698"
       },
       "outputCursor.send": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "8df8d3995beb3815e70a58999e223e4e77a985dd2ba0eee649adaa1af7c67346"
+        "sha256": "a5e7219c06c25a51fe962366c992281dc2bfae7f26a8fc9455bc4d701cdb6bf2"
       }
     },
     "clients/go/client.go": {
@@ -273,7 +286,7 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "abf7775fdf39071e3f0a6b2facea2379a4930c1ab08161a5662d99fc71241905"
+        "sha256": "cb762947b204739253b5afab61716769077d9d1cd409bda4fd1ca030b14b164a"
       }
     },
     "clients/go/env.go": {
@@ -281,13 +294,13 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "ffebca274da88457002ff2693ed9bec7ec977777cb338a557366a2cabbc6a5a7"
+        "sha256": "fa9b42918967a7455b72ca5d6894527b78c834abdc831b38057c587a32d880b8"
       },
       "defaultPollMax": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "68ac0ce8006b681d02b891054bcf0a9fb68b605fee22bde158bfa7ab48296542"
+        "sha256": "cec00cb55eb2d5458a8dd04a0ab308367f2175a68ddf62c8fcd1fe431a92b9fc"
       }
     },
     "guest/process/tracker.go": {
@@ -295,31 +308,31 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "876ab8016dad1c958bbbb4c7626ead8eafade99f9723bbb862c0d2d89dd98d77"
+        "sha256": "52eaec5698ef96e2dd5a72bee2675e62fa64434dd59afcadbe2143785ff16f94"
       },
       "maxSpoolRead": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "08e3aaeb4229699c0a25a4d7f85089a04433dd02e8e171de99171124d3b0e704"
+        "sha256": "ee28afccfa365345f26b9be9314bb46181dcb6cdcac1c7bde06eeca713c30cce"
       },
       "Tracker.reap": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "41c3db26f47c5bea9e1fead587bd06aa15101f248f5189725f7dca894f787e63"
+        "sha256": "0565aab8c1b8dcf37d7d24d0a17f480ce9a837f7b1465c6fc372ecd8c0b7c720"
       },
       "Tracker.pruneExpired": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "4a32782bb9b89bc1872a1433f9ca2c4310541e4ea04cb53404c0c475bbae268a"
+        "sha256": "cfa826c7f993769edfb9c79e1d94870b0192af92f2662fed2efd998ef9d9b480"
       },
       "Tracker.forget": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "ae791188681a7c3e0976d76c08524ba1c485e3346c4b08180364be53e1a3e942"
+        "sha256": "641dddbfd835bcfa3cb4979407661cde90af83deca6685258d396139eb905f4b"
       }
     }
   }
