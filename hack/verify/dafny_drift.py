@@ -27,12 +27,13 @@ This script fails when:
   3. an entry names a model that does not exist, or names none;
   4. a .dfy file in the directory is named by no entry;
   5. the manifest has a key twice, or an entry that is not
-     `{"models": ["<name>.dfy", ...], "sha256": "..."}`.
+     `{"models": ["<name>.dfy", ...], "sha256": "..."}`;
+  6. a listed file is not a relative path inside the repository.
 
 On 1, read the named models against the new code and change a model when the
 behavior it describes changed. Then run this script with --update and commit
 the manifest with the code change. The diff of the manifest shows a reviewer
-that modelled code changed. --update writes nothing while 2 to 5 fail.
+that modelled code changed. --update writes nothing while 2 to 6 fail.
 
 A Python symbol is `f`, `CONST`, `Class.method` or `Class.CONST`. Its
 fingerprint is the SHA-256 of its source lines with comments, docstrings,
@@ -204,6 +205,14 @@ def _entry_problem(entry: object) -> str | None:
     return None
 
 
+def _inside(root: Path, rel: str) -> bool:
+    """`rel` is a relative path without `..` that stays in `root`, also through a link."""
+    path = Path(rel)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    return (root / path).resolve().is_relative_to(root.resolve())
+
+
 def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
     """Problems found. With `update`, write the current fingerprints when there is none."""
     manifest, twice = load_manifest(manifest_path)
@@ -219,7 +228,9 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
     listed: dict[str, Path] = {}
     for rel, symbols in files.items():
         path = root / rel
-        if not path.is_file():
+        if not _inside(root, rel):
+            problems.append(f"{rel}: listed in {manifest_path.name}, is not a relative path inside the repository")
+        elif not path.is_file():
             problems.append(f"{rel}: listed in {manifest_path.name}, does not exist")
         elif path.suffix not in (".py", ".go"):
             problems.append(f"{rel}: only .py and .go files can be listed")

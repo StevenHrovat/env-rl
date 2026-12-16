@@ -104,7 +104,8 @@ the Go CI job, no Dafny needed) fails when:
 - a listed file or symbol no longer exists;
 - an entry names no model, or a model that does not exist;
 - a `.dfy` file here is named by no entry;
-- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory.
+- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory;
+- a listed file is not a relative path inside the repository (no `..`, no link that leaves it).
 
 For Python, the fingerprint covers the symbol's source lines without comments, docstrings, blank
 lines and trailing whitespace. A change of only those keeps it. A change of layout does not.

@@ -474,6 +474,36 @@ class Check(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("pkg/code.py: listed in modelled-code.json, does not exist", err)
 
+    def test_a_listed_file_must_be_inside_the_root(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name) / "outside.py"
+        outside.write_text(SOURCE)
+        (self.root / "pkg" / "link.py").symlink_to(outside)
+        for rel in (
+            os.path.relpath(outside, self.root),
+            str(outside),
+            "pkg/link.py",
+            "pkg/../pkg/code.py",
+        ):
+            manifest = json.loads(self.manifest.read_text())
+            manifest["files"][rel] = {"LIMIT": {"models": ["a.dfy"]}}
+            text = json.dumps(manifest)
+            self.manifest.write_text(text)
+            for args in ((), ("--update",)):
+                rc, _, err = self.run_main(*args)
+                self.assertEqual(rc, 1, rel)
+                self.assertIn(f"{rel}: listed in modelled-code.json, is not a relative path inside the repository", err)
+            self.assertEqual(self.manifest.read_text(), text)
+
+    def test_a_link_to_a_file_inside_the_root_passes(self):
+        (self.root / "pkg" / "link.py").symlink_to(self.code)
+        manifest = json.loads(self.manifest.read_text())
+        manifest["files"]["pkg/link.py"] = {"LIMIT": {"models": ["a.dfy"]}}
+        self.manifest.write_text(json.dumps(manifest))
+        self.assertEqual(self.run_main("--update")[0], 0)
+        self.assertEqual(self.run_main()[0], 0)
+
     def test_entry_without_fingerprint_fails(self):
         symbols = self.symbols()
         del symbols["LIMIT"]["sha256"]
