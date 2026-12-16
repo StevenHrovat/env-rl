@@ -25,25 +25,28 @@ This script fails when:
   1. a listed symbol has a fingerprint other than the recorded one;
   2. a listed file or symbol no longer exists;
   3. an entry names a model that does not exist, or names none;
-  4. a .dfy file in the directory is named by no entry.
+  4. a .dfy file in the directory is named by no entry;
+  5. the manifest has a key twice, or an entry that is not
+     `{"models": ["<name>.dfy", ...], "sha256": "..."}`.
 
 On 1, read the named models against the new code and change a model when the
 behavior it describes changed. Then run this script with --update and commit
 the manifest with the code change. The diff of the manifest shows a reviewer
-that modelled code changed.
+that modelled code changed. --update writes nothing while 2 to 5 fail.
 
-The fingerprint is the SHA-256 of the symbol's source lines with comments,
-the docstring, blank lines and trailing whitespace removed. A change of only
-those keeps it. A change of layout (a wrapped line) does not.
+A Python symbol is `f`, `CONST`, `Class.method` or `Class.CONST`. Its
+fingerprint is the SHA-256 of its source lines with comments, docstrings,
+blank lines and trailing whitespace removed. A change of only those keeps it.
+A change of layout (a wrapped line) does not.
 
-A Python symbol is `f`, `CONST`, `Class.method` or `Class.CONST`. A Go symbol
-is a top-level `f`, `Type.method` (the receiver's type without `*`), or a
-constant, variable or type, alone or in a `const (`, `var (` or `type (`
-group. Go files are read as gofmt leaves them: a top-level declaration starts
-in column 0 and its closing brace or parenthesis is alone in column 0.
+A Go symbol is a top-level `f`, `Type.method` (the receiver's type without
+`*`), or a constant, variable or type, alone or in a group.
+hack/verify/godecls reads Go files with go/parser and gives the SHA-256 of
+the declaration's tokens, thus comments and layout keep it. A member of a
+constant group that uses iota has the fingerprint of the full group.
 
 Standard library only, and no Dafny: the Go CI job runs it
-(`make verify-dafny-drift`).
+(`make verify-dafny-drift`). A manifest that lists a Go file needs `go`.
 
 Usage: hack/verify/dafny_drift.py [--update] [--root DIR] [--manifest FILE]
 """
@@ -56,21 +59,35 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tokenize
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path("docs/plans/telemetry/verify/modelled-code.json")
+GODECLS = "./hack/verify/godecls"
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_MODEL_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy$")
+
+
+def _target_names(target: ast.expr) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for elt in target.elts for name in _target_names(elt)]
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
 
 
 def _assigned_names(node: ast.stmt) -> list[str]:
+    """The names a statement binds: `A = 1`, `A = B = 1`, `A, B = 1, 2`, `A: int = 1`."""
     if isinstance(node, ast.Assign):
-        return [t.id for t in node.targets if isinstance(t, ast.Name)]
-    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-        return [node.target.id]
+        return [name for t in node.targets for name in _target_names(t)]
+    if isinstance(node, ast.AnnAssign):
+        return _target_names(node.target)
     return []
 
 
@@ -95,148 +112,138 @@ def _digest(lines: list[str]) -> str:
 
 
 def fingerprint(source: str, node: ast.stmt) -> str:
-    """SHA-256 of the node's lines without comments, docstring and blank lines."""
+    """SHA-256 of the node's lines without comments, docstrings and blank lines."""
+    lines = source.splitlines()
     first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
     last = node.end_lineno or node.lineno
-    skip: set[int] = set()
-    if isinstance(node, _DEFS) and ast.get_docstring(node, clean=False) is not None:
-        doc = node.body[0]
-        skip.update(range(doc.lineno, (doc.end_lineno or doc.lineno) + 1))
-    comments: dict[int, int] = {}
+
+    def column(line_no: int, utf8_offset: int) -> int:
+        # ast counts UTF-8 bytes, tokenize and str count characters.
+        return len(lines[line_no - 1].encode()[:utf8_offset].decode())
+
+    # Per line, the character ranges that are not code. None is the line end.
+    cuts: dict[int, list[tuple[int, int | None]]] = {}
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT:
-            comments[tok.start[0]] = tok.start[1]
-    kept: list[str] = []
-    lines = source.splitlines()
-    for no in range(first, last + 1):
-        if no in skip:
+            cuts.setdefault(tok.start[0], []).append((tok.start[1], None))
+    for sub in ast.walk(node):
+        if not isinstance(sub, _DEFS) or ast.get_docstring(sub, clean=False) is None:
             continue
+        # Only the docstring's own columns: code can share its first and last line.
+        doc = sub.body[0]
+        doc_last = doc.end_lineno or doc.lineno
+        for no in range(doc.lineno, doc_last + 1):
+            begin = column(no, doc.col_offset) if no == doc.lineno else 0
+            stop = column(no, doc.end_col_offset or 0) if no == doc_last else None
+            cuts.setdefault(no, []).append((begin, stop))
+
+    kept: list[str] = []
+    for no in range(first, last + 1):
         line = lines[no - 1]
-        if no in comments:
-            line = line[: comments[no]]
+        for begin, stop in sorted(cuts.get(no, []), reverse=True):
+            line = line[:begin] + ("" if stop is None else line[stop:])
         kept.append(line)
     return _digest(kept)
 
 
-_GO_FUNC = re.compile(r"^func (?:\((?:\w+ )?\*?(\w+)(?:\[[^\]]*\])?\) )?(\w+)")
-_GO_DECL = re.compile(r"^(?:const|var|type) (\w+)")
-_GO_GROUP = re.compile(r"^(?:const|var|type) \($")
-_GO_MEMBER = re.compile(r"^\t(\w+)")
+def go_fingerprints(paths: list[Path]) -> dict[Path, dict[str, str]]:
+    """Per Go file, the fingerprint of each top-level declaration (hack/verify/godecls)."""
+    if not paths:
+        return {}
+    try:
+        proc = subprocess.run(
+            ["go", "run", GODECLS, *(str(p.resolve()) for p in paths)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("the manifest lists Go files, and `go` is not on PATH") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"go run {GODECLS} failed: {proc.stderr.strip()}")
+    found = json.loads(proc.stdout)
+    return {p: found[str(p.resolve())] for p in paths}
 
 
-def go_symbols(source: str) -> dict[str, tuple[int, int]]:
-    """The 0-based first and last line of each top-level Go declaration."""
-    lines = source.splitlines()
-    found: dict[str, tuple[int, int]] = {}
-
-    def block_end(i: int) -> int:
-        # A declaration that opens a block on its first line ends at the
-        # closer that gofmt puts alone in column 0.
-        line = lines[i].rstrip()
-        if not line.endswith(("{", "(")):
-            return i
-        closer = "}" if line.endswith("{") else ")"
-        j = i + 1
-        while j < len(lines) and not lines[j].startswith(closer):
-            j += 1
-        return min(j, len(lines) - 1)
-
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if m := _GO_FUNC.match(line):
-            end = block_end(i)
-            found[f"{m.group(1)}.{m.group(2)}" if m.group(1) else m.group(2)] = (i, end)
-            i = end + 1
-        elif _GO_GROUP.match(line):
-            end = block_end(i)
-            j = i + 1
-            while j < end:
-                m = _GO_MEMBER.match(lines[j])
-                k = j + 1
-                if m:
-                    # A member runs to the next line at one tab that starts a
-                    # name, a comment or nothing.
-                    while k < end and (lines[k].startswith("\t\t") or lines[k][:2] in ("\t}", "\t)")):
-                        k += 1
-                    found[m.group(1)] = (j, k - 1)
-                j = k
-            i = end + 1
-        elif m := _GO_DECL.match(line):
-            end = block_end(i)
-            found[m.group(1)] = (i, end)
-            i = end + 1
-        else:
-            i += 1
-    return found
-
-
-def _strip_go_comments(text: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c in "\"'`":
-            j = i + 1
-            while j < n and text[j] != c:
-                j += 2 if text[j] == "\\" and c != "`" else 1
-            out.append(text[i : j + 1])
-            i = j + 1
-        elif text.startswith("//", i):
-            while i < n and text[i] != "\n":
-                i += 1
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def go_fingerprint(source: str, qualname: str) -> str | None:
-    """SHA-256 of a Go declaration's lines without comments and blank lines."""
-    span = go_symbols(source).get(qualname)
-    if span is None:
-        return None
-    text = "\n".join(source.splitlines()[span[0] : span[1] + 1])
-    return _digest(_strip_go_comments(text).splitlines())
-
-
-def symbol_fingerprint(rel: str, source: str, qualname: str) -> str | None:
-    """The fingerprint of `qualname` in the file `rel`, None when it is not there."""
-    if rel.endswith(".go"):
-        return go_fingerprint(source, qualname)
+def python_fingerprint(rel: str, source: str, qualname: str) -> str | None:
+    """The fingerprint of `qualname` in the Python file `rel`, None when it is not there."""
     node = find_symbol(ast.parse(source, filename=rel), qualname)
     return None if node is None else fingerprint(source, node)
 
 
+def load_manifest(path: Path) -> tuple[dict, list[str]]:
+    """The manifest and each key that an object of it has twice."""
+    twice: list[str] = []
+
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for key, value in items:
+            if key in out:
+                twice.append(key)
+            out[key] = value
+        return out
+
+    return json.loads(path.read_text(), object_pairs_hook=pairs), twice
+
+
+def _entry_problem(entry: object) -> str | None:
+    if not isinstance(entry, dict):
+        return "is not an object"
+    models = entry.get("models")
+    if not isinstance(models, list) or not models:
+        return "names no model"
+    for model in models:
+        if not isinstance(model, str) or not _MODEL_NAME.match(model):
+            return f"names {model!r}, which is not a bare .dfy file name"
+    if len(set(models)) != len(models):
+        return "names a model twice"
+    return None
+
+
 def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
-    """Problems found. With `update`, write the current fingerprints first."""
-    manifest = json.loads(manifest_path.read_text())
+    """Problems found. With `update`, write the current fingerprints when there is none."""
+    manifest, twice = load_manifest(manifest_path)
     model_dir = manifest_path.parent
-    problems: list[str] = []
+    problems = [f"{manifest_path.name}: the key {key!r} is there twice" for key in twice]
     changed: list[str] = []
     used_models: set[str] = set()
 
-    for rel, symbols in manifest["files"].items():
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict):
+        return [*problems, f'{manifest_path.name}: no "files" object']
+
+    listed: dict[str, Path] = {}
+    for rel, symbols in files.items():
         path = root / rel
         if not path.is_file():
             problems.append(f"{rel}: listed in {manifest_path.name}, does not exist")
-            continue
-        if path.suffix not in (".py", ".go"):
+        elif path.suffix not in (".py", ".go"):
             problems.append(f"{rel}: only .py and .go files can be listed")
-            continue
-        source = path.read_text()
-        for qualname, entry in symbols.items():
-            models = entry.get("models") or []
-            if not models:
-                problems.append(f"{rel}: {qualname} names no model")
+        elif not isinstance(symbols, dict):
+            problems.append(f"{rel}: is not an object of symbols")
+        else:
+            listed[rel] = path
+    try:
+        go = go_fingerprints([p for p in listed.values() if p.suffix == ".go"])
+    except RuntimeError as exc:
+        return [*problems, str(exc)]
+
+    for rel, path in listed.items():
+        source = path.read_text() if path.suffix == ".py" else ""
+        for qualname, entry in files[rel].items():
+            if problem := _entry_problem(entry):
+                problems.append(f"{rel}: {qualname} {problem}")
+                continue
+            models = entry["models"]
+            used_models.update(models)
             for model in models:
-                used_models.add(model)
                 if not (model_dir / model).is_file():
                     problems.append(f"{rel}: {qualname} names {model}, which does not exist")
-            digest = symbol_fingerprint(rel, source, qualname)
+            if path.suffix == ".go":
+                digest = go[path].get(qualname)
+            else:
+                digest = python_fingerprint(rel, source, qualname)
             if digest is None:
                 problems.append(
                     f"{rel}: {qualname} not found (renamed or removed); modelled by {', '.join(models)}"
@@ -251,7 +258,7 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
         if model not in used_models:
             problems.append(f"{model}: no entry of {manifest_path.name} names it")
 
-    if update:
+    if update and not problems:
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     return changed + problems
 
@@ -277,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    count = sum(len(s) for s in json.loads(manifest_path.read_text())["files"].values())
+    count = sum(len(s) for s in load_manifest(manifest_path)[0]["files"].values())
     verb = "Recorded" if args.update else "Checked"
     print(f"{verb} {count} modelled symbols in {manifest_path.name}.")
     return 0

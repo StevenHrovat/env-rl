@@ -25,6 +25,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -100,13 +101,56 @@ func addOffset(off int64, n int) int64 {
 func generic[T any](v T) T {
 \treturn v
 }
+
+func (s *Set[T]) Add(v T) {
+\ts.items = append(s.items, v)
+}
+
+func (*Process) unnamed() int { return 1 }
+
+func wrapped(
+\tctx context.Context,
+\tname string,
+) (int, error) { // why
+\treturn len(name), nil
+}
+
+const usage = `first
+}
+) last`
+
+var joined = "a" +
+\t"b"
+
+type (
+\tfirst struct {
+\t\ta int
+
+\t\tb int
+\t}
+
+\tsecond int
+)
+
+const low, high = 1, 2
+
+var (
+\tleft, right = 3, 4
+)
+
+const (
+\tzero = iota
+\tone
+\ttwo
+)
 """
 
 
-def go_digest(source: str, qualname: str) -> str:
-    got = dafny_drift.go_fingerprint(source, qualname)
-    assert got is not None, qualname
-    return got
+def go_decls(source: str) -> dict[str, str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "code.go"
+        path.write_text(source)
+        return dafny_drift.go_fingerprints([path])[path]
 
 
 def digest(source: str, qualname: str) -> str:
@@ -161,6 +205,46 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(digest(a, "f"), digest(b, "f"))
 
 
+    def test_code_on_a_docstring_line_is_code(self):
+        for a, b in (
+            ('def f(x=1): """Doc."""\n', 'def f(x=2): """Doc."""\n'),
+            ('def f():\n    """Doc."""; return 1\n', 'def f():\n    """Doc."""; return 2\n'),
+            ('def f():\n    """Doc.\n    """; return 1\n', 'def f():\n    """Doc.\n    """; return 2\n'),
+        ):
+            self.assertNotEqual(digest(a, "f"), digest(b, "f"), a)
+            self.assertEqual(digest(a, "f"), digest(a.replace("Doc.", "Other, é."), "f"), a)
+
+    def test_a_docstring_after_a_wide_character_is_cut_at_its_columns(self):
+        a = 'def f(x="é"): """Doc."""; return 1\n'
+        self.assertEqual(digest(a, "f"), digest(a.replace("Doc.", "Other."), "f"))
+        self.assertNotEqual(digest(a, "f"), digest(a.replace("return 1", "return 2"), "f"))
+
+    def test_a_class_ignores_the_docstrings_of_its_methods(self):
+        a = 'class C:\n    """One."""\n\n    def m(self):\n        """Two."""\n        return 1\n'
+        b = a.replace("One.", "Uno.").replace("Two.", "Dos.")
+        self.assertEqual(digest(a, "C"), digest(b, "C"))
+        self.assertNotEqual(digest(a, "C"), digest(a.replace("return 1", "return 2"), "C"))
+        # A string that is not the first statement is code.
+        c = 'def f():\n    x = 1\n    """text"""\n    return x\n'
+        self.assertNotEqual(digest(c, "f"), digest(c.replace("text", "other"), "f"))
+
+    def test_each_name_of_an_assignment_is_a_symbol(self):
+        source = "A = B = 1\nC, (D, *E) = 2, (3, 4)\n[F, G] = 5, 6\nH: int = 7\nx.y = 8\n"
+        tree = ast.parse(source)
+        for name in "ABCDEFGH":
+            self.assertIsNotNone(dafny_drift.find_symbol(tree, name), name)
+        for name in ("x", "y", "x.y"):
+            self.assertIsNone(dafny_drift.find_symbol(tree, name), name)
+        self.assertNotEqual(digest(source, "B"), digest(source.replace("B = 1", "B = 9"), "B"))
+        self.assertNotEqual(digest(source, "E"), digest(source.replace("(3, 4)", "(3, 5)"), "E"))
+        self.assertEqual(digest(source, "A"), digest(source.replace("(3, 4)", "(3, 5)"), "A"))
+
+    def test_the_last_definition_wins(self):
+        source = "def f():\n    return 1\n\n\ndef f():\n    return 2\n"
+        self.assertEqual(digest(source, "f"), digest(source.replace("return 1", "return 0"), "f"))
+        self.assertNotEqual(digest(source, "f"), digest(source.replace("return 2", "return 3"), "f"))
+
+
 class GoFingerprint(unittest.TestCase):
     NAMES = (
         "attempts",
@@ -173,53 +257,94 @@ class GoFingerprint(unittest.TestCase):
         "outputCursor.flush",
         "addOffset",
         "generic",
+        "Set.Add",
+        "Process.unnamed",
+        "wrapped",
+        "usage",
+        "joined",
+        "first",
+        "second",
+        "low",
+        "high",
+        "left",
+        "right",
+        "zero",
+        "one",
+        "two",
     )
 
+    @classmethod
+    def setUpClass(cls):
+        cls.base = go_decls(GO_SOURCE)
+
     def test_finds_each_kind_of_declaration(self):
-        self.assertEqual(tuple(dafny_drift.go_symbols(GO_SOURCE)), self.NAMES)
-        for name in ("follow", "Process.step", "missing", "fmt"):
-            self.assertIsNone(dafny_drift.go_fingerprint(GO_SOURCE, name), name)
+        self.assertEqual(sorted(self.base), sorted(self.NAMES))
 
-    def test_spans(self):
-        lines = GO_SOURCE.splitlines()
-        spans = dafny_drift.go_symbols(GO_SOURCE)
-        text = {name: lines[a : b + 1] for name, (a, b) in spans.items()}
-        self.assertEqual(text["attempts"], ["\tattempts = 11"])
-        self.assertEqual(text["long"], ['\tlong     = "a" +', '\t\t"b"'])
-        self.assertEqual(text["output"][-1], "}")
-        self.assertEqual(text["Process.follow"][0][:25], "func (p *Process) follow(")
-        self.assertEqual(text["Process.follow"][-1], "}")
-        self.assertEqual(text["outputCursor.flush"], ["func (c outputCursor) flush() error { return nil }"])
-
-    def test_comments_and_blank_lines_keep_it(self):
+    def test_comments_and_layout_keep_it(self):
         edited = (
             GO_SOURCE.replace("// a comment", "// another comment\n\t// and a line")
             .replace("/* inline */", "/* other */")
             .replace("\t\t}\n\n\t}", "\t\t}\n\t}")
             .replace("// follow reads the output.", "// follow follows.")
             .replace("\tattempts = 11", "\tattempts = 11 // eleven")
+            .replace("{ // why", "{ // because")
+            .replace("\t\ta int\n\n", "\t\ta int\n\t\t// b is next.\n")
+            .replace("return off + int64(n)", "return off +\n\t\tint64(n)")
+            .replace('"a" +\n\t"b"', '"a" + "b"')
         )
         self.assertNotEqual(edited, GO_SOURCE)
-        for name in self.NAMES:
-            self.assertEqual(go_digest(edited, name), go_digest(GO_SOURCE, name), name)
+        self.assertEqual(go_decls(edited), self.base)
 
-    def test_code_changes_change_it(self):
-        for old, new, name in (
-            ("attempts = 11", "attempts = 12", "attempts"),
-            ('"b"', '"c"', "long"),
-            ("single = 3", "single = 4", "single"),
-            ("// not a comment", "// still not a comment", "errEnded"),
-            ("%w // text", "%w // other", "Process.follow"),
-            ("p.step()", "p.next()", "Process.follow"),
-            ("return nil }", "return io.EOF }", "outputCursor.flush"),
-            ("off + int64(n)", "off - int64(n)", "addOffset"),
-            ("stdout bytes.Buffer", "stdout, stderr bytes.Buffer", "output"),
+    def test_a_code_change_changes_only_its_declaration(self):
+        for old, new, names in (
+            ("attempts = 11", "attempts = 12", ["attempts"]),
+            ('"a" +\n\t\t"b"', '"a" +\n\t\t"c"', ["long"]),
+            ("single = 3", "single = 4", ["single"]),
+            ("// not a comment", "// still not a comment", ["errEnded"]),
+            ("%w // text", "%w // other", ["Process.follow"]),
+            ("p.step()", "p.next()", ["Process.follow"]),
+            ("return nil }", "return io.EOF }", ["outputCursor.flush"]),
+            ("off + int64(n)", "off - int64(n)", ["addOffset"]),
+            ("stdout bytes.Buffer", "stdout, stderr bytes.Buffer", ["output"]),
+            # The line parser of the first version ended these too early.
+            ("return len(name), nil", "return len(name) + 1, nil", ["wrapped"]),
+            ("name string,", "name, other string,", ["wrapped"]),
+            (") last`", ") end`", ["usage"]),
+            ("first\n}", "first\n}}", ["usage"]),
+            ('var joined = "a" +\n\t"b"', 'var joined = "a" +\n\t"c"', ["joined"]),
+            ("\t\tb int\n\t}", "\t\tb int64\n\t}", ["first"]),
+            ("second int", "second int64", ["second"]),
+            ("s.items = append(s.items, v)", "s.items = append(s.items, v, v)", ["Set.Add"]),
+            ("unnamed() int { return 1 }", "unnamed() int { return 2 }", ["Process.unnamed"]),
+            # Each name of a specification has the specification's fingerprint.
+            ("const low, high = 1, 2", "const low, high = 1, 3", ["high", "low"]),
+            ("left, right = 3, 4", "left, right = 3, 5", ["left", "right"]),
+            # A member of an iota group has the fingerprint of the group.
+            ("\tzero = iota\n\tone", "\tzero = iota\n\tadded\n\tone", ["added", "one", "two", "zero"]),
+            ("\tone\n\ttwo", "\ttwo\n\tone", ["one", "two", "zero"]),
         ):
-            edited = GO_SOURCE.replace(old, new)
-            self.assertNotEqual(go_digest(edited, name), go_digest(GO_SOURCE, name), new)
-            for other in self.NAMES:
-                if other != name:
-                    self.assertEqual(go_digest(edited, other), go_digest(GO_SOURCE, other), (new, other))
+            self.assertIn(old, GO_SOURCE)
+            got = go_decls(GO_SOURCE.replace(old, new))
+            moved = sorted(n for n in got if got[n] != self.base.get(n))
+            self.assertEqual(moved, names, new)
+
+    def test_a_group_member_differs_from_the_same_text_under_another_keyword(self):
+        a = go_decls("package p\n\nconst (\n\tx = 1\n\ty = 2\n)\n")
+        b = go_decls("package p\n\nvar (\n\tx = 1\n\ty = 2\n)\n")
+        self.assertNotEqual(a["x"], b["x"])
+
+    def test_the_working_directory_does_not_matter(self):
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                self.assertEqual(go_decls(GO_SOURCE), self.base)
+            finally:
+                os.chdir(here)
+
+    def test_a_file_that_does_not_parse_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "expected"):
+            go_decls("package p\n\nfunc f( {\n")
 
 
 class Check(unittest.TestCase):
@@ -296,6 +421,10 @@ class Check(unittest.TestCase):
         self.manifest.write_text(json.dumps(manifest))
         self.assertEqual(self.run_main()[0], 1)
         self.assertEqual(self.run_main("--update")[0], 0)
+        self.assertEqual(
+            json.loads(self.manifest.read_text())["files"]["pkg/code.go"]["attempts"]["sha256"],
+            go_decls(GO_SOURCE)["attempts"],
+        )
         self.assertEqual(self.run_main(), (0, "Checked 4 modelled symbols in modelled-code.json.\n", ""))
         (self.root / "pkg" / "code.go").write_text(GO_SOURCE.replace("p.step()", "p.next()"))
         rc, _, err = self.run_main()
@@ -303,7 +432,13 @@ class Check(unittest.TestCase):
         self.assertIn("pkg/code.go: Process.follow changed; modelled by a.dfy", err)
         self.assertNotIn("attempts", err)
         (self.root / "pkg" / "code.go").write_text(GO_SOURCE.replace("follow(", "follow2("))
-        self.assertIn("Process.follow not found", self.run_main()[2])
+        rc, _, err = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("pkg/code.go: Process.follow not found (renamed or removed); modelled by a.dfy", err)
+        (self.root / "pkg" / "code.go").write_text("package env\n\nfunc broken( {\n")
+        rc, _, err = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("go run ./hack/verify/godecls failed", err)
 
     def test_other_file_types_fail(self):
         (self.root / "pkg" / "code.rs").write_text("fn main() {}\n")
@@ -337,6 +472,53 @@ class Check(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("pkg/code.py: LIMIT names gone.dfy, which does not exist", err)
         self.assertIn("pkg/code.py: plain names no model", err)
+
+    def test_update_writes_nothing_when_a_problem_remains(self):
+        self.code.write_text(SOURCE.replace("return 2", "return 3").replace("LIMIT = 3", "LIMIT = 4"))
+        symbols = self.symbols()
+        symbols["missing"] = {"models": ["a.dfy"]}
+        self.write_manifest(symbols)
+        before = self.manifest.read_text()
+        rc, out, err = self.run_main("--update")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("pkg/code.py: missing not found", err)
+        self.assertEqual(self.manifest.read_text(), before)
+
+    def test_models_must_be_a_list_of_bare_dfy_names(self):
+        (self.models / "sub").mkdir()
+        (self.models / "sub" / "c.dfy").write_text("module C {}\n")
+        (self.models / "notes.txt").write_text("text\n")
+        for models, text in (
+            ("a.dfy", "names no model"),
+            (None, "names no model"),
+            (["sub/c.dfy"], "names 'sub/c.dfy', which is not a bare .dfy file name"),
+            (["../verify/a.dfy"], "names '../verify/a.dfy', which is not a bare .dfy file name"),
+            (["notes.txt"], "names 'notes.txt', which is not a bare .dfy file name"),
+            ([3], "names 3, which is not a bare .dfy file name"),
+            (["a.dfy", "a.dfy"], "names a model twice"),
+        ):
+            symbols = self.symbols()
+            symbols["LIMIT"]["models"] = models
+            self.write_manifest(symbols)
+            for args in ((), ("--update",)):
+                rc, _, err = self.run_main(*args)
+                self.assertEqual(rc, 1, models)
+                self.assertIn(f"pkg/code.py: LIMIT {text}", err)
+        symbols = self.symbols()
+        symbols["LIMIT"] = "a.dfy"
+        self.write_manifest(symbols)
+        self.assertIn("pkg/code.py: LIMIT is not an object", self.run_main()[2])
+
+    def test_a_key_that_is_there_twice_fails(self):
+        entry = json.dumps(self.symbols()["LIMIT"])
+        text = '{"files": {"pkg/code.py": {"LIMIT": {"models": ["b.dfy"], "sha256": "0"}, "LIMIT": ' + entry + "}}}"
+        self.manifest.write_text(text)
+        (self.models / "b.dfy").unlink()
+        for args in ((), ("--update",)):
+            rc, _, err = self.run_main(*args)
+            self.assertEqual(rc, 1)
+            self.assertIn("modelled-code.json: the key 'LIMIT' is there twice", err)
+        self.assertEqual(self.manifest.read_text(), text)
 
     def test_model_with_no_entry_fails(self):
         (self.models / "c.dfy").write_text("module C {}\n")
