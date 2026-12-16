@@ -18,7 +18,7 @@ changes (see [Drift check](#drift-check)).
 | `warm_pool.dfy`             | Warm-pool bookkeeping with one teardown that ends the driver. Module `WarmPool` is the design #221 ships; module `WarmPoolBefore` is the code before #221 (P-9 to P-11)                                                                                                                                                                                                                | 16 verified, 3 errors  |
 | `warm_pool_generations.dfy` | Teardowns that bump a generation (`_teardowns`) and do not end the driver, a warm claim in two steps, ghost current and stale reservations, and the generation each pooled actor entered in                                                                                                                                                                                            | 32 verified, 3 errors  |
 | `warm_pool_drain.dfy`       | #221's third review round and AC-15.8 to AC-15.10. Module `WarmPoolDrain`: `unwarm_pool` and a shrinking `resize_pool` that start a pool generation (`_pool_gens`), P-9, P-11 and DRAIN. Module `WarmPoolRunIds`: run ids, `reap(run)`, failed and cancelled deletes, `release`, a cancelled `warm_pool`, a cold `acquire` (ORPHAN, TRACKED)                                           | 65 verified, 10 errors |
-| `output_resume.dfy`         | The follow loop of `clients/go/follow.go` and `clients/python/src/ate_env_rl/follow.py` with the guest's `StreamProcessOutput` as the server: spools that only grow, messages lost when a stream breaks, reopens from the received offsets, the budget of 11 attempts, the wait, the resume count and the window (RS-3, RS-10, RS-11, RS-13, RS-14, RS-18, RS-21, RS-23, RS-24, RS-38) | 67 verified, 0 errors  |
+| `output_resume.dfy`         | The follow loop of `clients/go/follow.go` and `clients/python/src/ate_env_rl/follow.py` with the guest's `StreamProcessOutput` as the server: spools that only grow, messages lost when a stream breaks, reopens from the received offsets, the budget of 11 attempts, the wait, the resume count and the window (RS-3, RS-10, RS-11, RS-13, RS-14, RS-18, RS-21, RS-23, RS-24, RS-38) | 74 verified, 0 errors  |
 | `warm_pool_ttl.dfy`         | The time-to-live renewal state of #189 and #190: which actors `_TtlRenewalController` renews and in which state, across acquire, `warm_pool`, a warm claim, release, recycle, a failed delete, a reap and an expiry on the server, with each awaited controller call as a step that lands later (FL-41, FL-42, FL-45, FL-48)                                                           | 104 verified, 0 errors |
 
 Each piece of code between two `await`s is one atomic action on a shared state. Proving that every
@@ -109,8 +109,10 @@ In `output_resume.dfy` each action is one step of the process (`Write`, `Process
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
 after any step with its sent and unread messages lost. A ghost `history` lists the attempts that
 ended, each with how it ended and whether it delivered a message. `TrailingDry`, `WaitAfter` and
-`Reopens` are functions of that list, and the invariant compares the code's counters with them. The
-`...Safe` lemmas prove that each action keeps the invariant, which holds six properties:
+`Reopens` are functions of that list, and the invariant compares the code's counters with them. An
+open attempt has two more ghost fields: `delivered`, the number of messages the client read on it,
+and `startReceived`, the received count at its open. The `...Safe` lemmas prove that each action
+keeps the invariant, which holds seven properties:
 
 - WINDOW: the bytes the client kept on a stream are the spool's bytes from the first offset to the
   request offset. No byte is lost, repeated or out of order.
@@ -120,20 +122,30 @@ ended, each with how it ended and whether it delivered a message. `TrailingDry`,
   `RS-23`).
 - BUDGET: the count the code keeps equals `TrailingDry(history)`, the attempts at the end of the
   history that broke with no message. A message or a window end starts the count again (`RS-38`).
-  The loop fails at 11 and does not continue past 10 (`BudgetBounds`, `EleventhDryBreakEndsIt`).
+  The loop fails at 11 and does not continue past 10 (`BudgetBounds`). `ElevenDryBreaksEndIt` proves
+  the sequence from a count of zero: each of the first ten dry breaks leaves the loop running and
+  adds one resume, and the eleventh ends it. `EleventhDryBreakEndsIt` proves the last step alone
+  from any state with a count of ten.
 - WAIT: the wait equals `WaitAfter(history)`: the lower bound after a window end, and after a break
   twice the wait before it (the lower bound when the attempt delivered a message), up to the upper
   bound.
-- RESUMES: the resume count equals `Reopens(history)`: the breaks after which the follow opened
-  again. A window end and the break that ends the budget do not count.
+- RESUMES: the resume count equals `Reopens(history)`: the breaks that passed the budget check. Both
+  clients count the break before the backoff. Thus a break whose backoff the caller cancels counts
+  too, with no reopen after it. A window end and the break that ends the budget do not count.
 - RECEIVED: the byte count that a `ProcessLostError` reports is the number of bytes kept.
+- PROGRESS: the flag that an attempt reports is set exactly when the client read a message on it
+  (`delivered > 0`): a message of either stream or the exit message, with or without bytes, as
+  `outputAttempt` and `_attempt` set it after each read. An attempt that added a byte to the
+  received count thus has the flag. BUDGET, WAIT and RESUMES take the flag into `history`, so
+  without this property a `Recv` that does not set it passes them.
 
 Five lemmas verify concrete traces. `BreakBeforeReadWitness`: a break after the guest sent two bytes
-and before the client read them, then a reopen that delivers them once, then a stream failure after
-the exit message. `WaitFromPastTheEndWitness`: a follow from an offset past the end of both spools.
-`LostExitWitness`: an exit message lost on the wire. `ResetWitness`: a break after a stderr message
-and a window end start the count and the wait again. `WaitCapWitness`: the wait doubles to its upper
-bound.
+and before the client read them, then a reopen that delivers them once and sets the flag (a break at
+that point starts the count and the wait again), then a stream failure after the exit message.
+`WaitFromPastTheEndWitness`: a follow from an offset past the end of both spools. `LostExitWitness`:
+an exit message lost on the wire. `ResetWitness`: a break after a stderr message and a window end
+start the count and the wait again, and a cancel during a backoff keeps the resume of the break
+before it. `WaitCapWitness`: the wait doubles to its upper bound.
 
 ## Run
 
@@ -142,7 +154,7 @@ dafny verify telemetry.dfy                # 14 verified, 0 errors
 dafny verify warm_pool.dfy                # 16 verified, 3 errors, all in WarmPoolBefore
 dafny verify warm_pool_generations.dfy    # 32 verified, 3 errors: the three lemmas above
 dafny verify warm_pool_drain.dfy          # 65 verified, 10 errors: the ten lemmas above
-dafny verify output_resume.dfy            # 67 verified, 0 errors
+dafny verify output_resume.dfy            # 74 verified, 0 errors
 dafny verify warm_pool_ttl.dfy            # 104 verified, 0 errors
 ```
 
@@ -179,17 +191,21 @@ the Go CI job, no Dafny needed) fails when:
 - a listed file or symbol no longer exists;
 - an entry names no model, or a model that does not exist;
 - a `.dfy` file here is named by no entry;
-- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory.
+- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory;
+- a listed file is not a relative path inside the repository (no `..`, no link that leaves it).
 
 For Python, the fingerprint covers the symbol's source lines without comments, docstrings, blank
 lines and trailing whitespace. A change of only those keeps it. A change of layout does not.
 
 For Go, [hack/verify/godecls](../../../../hack/verify/godecls/main.go) reads the file with
-`go/parser` and the fingerprint covers the tokens of the declaration. Comments and layout are not
-tokens, thus a change of only those keeps it. Each name of a declaration with more than one name
-(`a, b = 1, 2`) has the same fingerprint. In a constant group that uses `iota` or leaves out a
-value, each member has the fingerprint of the full group, because its value depends on the members
-before it. A manifest that lists a Go file needs `go` on `PATH`.
+`go/parser` and the fingerprint covers the tokens of the declaration. Comments, blank lines and
+indentation are not tokens, thus a change of only those keeps it. A line break changes it where Go
+adds a semicolon or the wrap needs a last comma: `func f() int { return 1 }` and its form on three
+lines differ. A directive (`//go:embed`, `//go:build`) is a comment, thus a change of it keeps the
+fingerprint. Each name of a declaration with more than one name (`a, b = 1, 2`) has the same
+fingerprint. In a constant group that uses `iota` or leaves out a value, each member has the
+fingerprint of the full group, because its value depends on the members before it. A manifest that
+lists a Go file needs `go` on `PATH`.
 
 When the check fails on a changed symbol:
 
@@ -257,9 +273,10 @@ entry too.
   exit message with output missing. The model does not cover this.
 - In `output_resume.dfy` the guest sends no message with no bytes (`outputCursor.send`), so `Send`
   needs at least one byte. The clients count any message as progress, also one with no bytes or with
-  an unknown field. `RecvSafe` covers a wire that holds an empty message, but no action puts one
-  there. `ate-env-api` between the client and the guest only forwards messages. Its one retry of the
-  guest open comes before the first forwarded message and is not modelled.
+  an unknown field. `RecvSafe` covers a wire that holds an empty message, and PROGRESS holds for it,
+  but no action puts one there. `ate-env-api` between the client and the guest only forwards
+  messages. Its one retry of the guest open comes before the first forwarded message and is not
+  modelled.
 - `telemetry.dfy` models the rename of the bare reserved names only. `main` escapes `other` or
   `unknown` followed by any number of `_repo` (`other_repo` becomes `other_repo_repo`), which keeps
   the mapping one-to-one; the model does not cover that step. It models parseable inputs only:

@@ -31,7 +31,10 @@
 //
 // `history` is a ghost list of the attempts that ended, each with how it
 // ended and whether it delivered a message. BUDGET, WAIT and RESUMES compare
-// what the code keeps with functions of that list.
+// what the code keeps with functions of that list. An open attempt has two
+// more ghost fields, the number of messages the client read on it and the
+// byte count at its open. PROGRESS compares the code's flag with them, so the
+// list gets a flag that the model checked.
 //
 //   WINDOW    the bytes the client kept on a stream are the spool's bytes from
 //             the first offset to the request offset: no byte is lost,
@@ -47,10 +50,17 @@
 //   WAIT      the wait is the lower bound after a window end, and after a
 //             break it is twice the wait before it (the lower bound when the
 //             attempt delivered a message), up to the upper bound
-//   RESUMES   the resume count is the number of breaks after which the follow
-//             opened again: a window end and the break that ends the budget
-//             do not count
+//   RESUMES   the resume count is the number of breaks that passed the budget
+//             check. The code counts the break before the backoff, thus a
+//             break whose backoff the caller then cancels counts too, with
+//             no reopen after it. A window end and the break that ends the
+//             budget do not count
 //   RECEIVED  the byte count a ProcessLostError reports is the bytes kept
+//   PROGRESS  the flag an attempt reports is set exactly when the client read
+//             a message on it: any message, of either stream or the exit
+//             message, with or without bytes (`progress = true` after each
+//             read in outputAttempt and _attempt). Thus an attempt that added
+//             a byte to the received count has the flag
 
 module OutputResume {
 
@@ -63,7 +73,9 @@ module OutputResume {
     curErr: nat,          // the guest's outputCursor.stderr
     wire: seq<Msg>,       // sent by the guest, not yet received by the client
     progress: bool,       // the attempt delivered a message
-    exit: bool            // the client has the exit message (out.exit is set)
+    exit: bool,           // the client has the exit message (out.exit is set)
+    ghost delivered: nat,       // the messages the client read on this attempt
+    ghost startReceived: nat    // `received` when the attempt opened
   )
 
   datatype Option<T> = None | Some(v: T)
@@ -113,7 +125,8 @@ module OutputResume {
     else 0
   }
 
-  // RESUMES: the breaks after which the follow opened again.
+  // RESUMES: the breaks that passed the budget check. The follow opens again
+  // after each of them unless Cancel ends its backoff.
   function Reopens(h: seq<Ended>): nat {
     if h == [] then 0
     else Reopens(h[..|h| - 1])
@@ -185,7 +198,10 @@ module OutputResume {
           && ExitLast(a.wire)
           && (!NoExit(a.wire) ==>
                 s.exited && a.curOut >= |s.spoolOut| && a.curErr >= |s.spoolErr|)
-          && (a.exit ==> a.wire == [] && a.progress && AtEnd(s)))
+          && (a.exit ==> a.wire == [] && a.progress && AtEnd(s))
+          && (a.progress <==> a.delivered > 0)                            // PROGRESS
+          && s.received >= a.startReceived
+          && (s.received > a.startReceived ==> a.progress))
   }
 
   // The counters against the history. Opaque, so the proofs about bytes do
@@ -227,7 +243,7 @@ module OutputResume {
   function Open(s: State): State
     requires s.status.Following? && s.att.None?
   {
-    s.(att := Some(Attempt(s.offOut, s.offErr, [], false, false)))
+    s.(att := Some(Attempt(s.offOut, s.offErr, [], false, false, 0, s.received)))
   }
 
   // outputCursor.send: the next bytes of one spool after the cursor. It sends
@@ -257,13 +273,14 @@ module OutputResume {
 
   // ------------------------------------------------------------- the client
   // on_msg / the onMsg closure: keep the bytes and move the request offset.
-  // After the exit message the client reads no more.
+  // The attempt sets `progress` at each message it reads, before the closure
+  // looks at it. After the exit message the client reads no more.
   function Recv(s: State): State
     requires s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
   {
     var a := s.att.v;
     var m := a.wire[0];
-    var rest := a.(wire := a.wire[1..], progress := true);
+    var rest := a.(wire := a.wire[1..], progress := true, delivered := a.delivered + 1);
     match m
     case Stdout(d) =>
       s.(att := Some(rest), out := s.out + d, offOut := s.offOut + |d|,
@@ -297,12 +314,14 @@ module OutputResume {
         if failed >= ATTEMPTS then
           s.(att := None, failed := failed, wait := wait, status := OutOfBudget, history := h)
         else
-          // Sleep `wait`, then double it up to the bound.
+          // Count the resume, sleep `wait`, then double it up to the bound.
+          // The count comes before the sleep (out.resumes++, out.resumes += 1).
           s.(att := None, failed := failed, resumes := s.resumes + 1, history := h,
              wait := if wait * 2 <= s.maxWait then wait * 2 else s.maxWait)
   }
 
-  // The caller's cancel, or a closed channel, during a backoff.
+  // The caller's cancel, or a closed channel, during a backoff. The break
+  // before it is already in `resumes`.
   function Cancel(s: State): State
     requires s.status.Following? && s.att.None?
   {
@@ -600,6 +619,10 @@ module OutputResume {
     assert s4.att.v.wire == [] + [Stdout([7, 8])] == [Stdout([7, 8])];
     var s5 := Recv(s4);
     assert s5.out == [7, 8] && s5.offOut == 2 && s5.att.v.wire == [];
+    assert s5.att.v.progress && s5.received == 2;
+    // A break here is after a stdout message: the count and the wait start again.
+    var b := EndAttempt(s5, Broken);
+    assert b.failed == 0 && b.wait == 100 && b.resumes == 2;
     var s6 := Recv(SendExit(s5));
     assert s6.att.v.exit && s6.status.Following?;
     var s7 := EndAttempt(s6, Unresumable);
@@ -654,6 +677,8 @@ module OutputResume {
     var s8 := EndAttempt(Open(s7), Unresumable);
     assert s8.status.Stopped? && s8.resumes == 4;
     assert Cancel(s7).status.Stopped?;
+    // A cancel during the backoff after the fourth break: that break counts.
+    assert Cancel(s6).status.Stopped? && Cancel(s6).resumes == 4;
   }
 
   // The wait doubles from 50 up to the bound of 2000 and stays there.
@@ -670,8 +695,55 @@ module OutputResume {
     assert s5.wait == 1600 && s6.wait == 2000 && s7.wait == 2000 && s7.failed == 7;
   }
 
-  // Dry breaks from any state of the loop: the tenth leaves it running, the
-  // eleventh ends it with ten resumes more than before the first.
+  // One attempt that opens and breaks with no message.
+  function DryBreak(s: State): State
+    requires s.status.Following? && s.att.None?
+  {
+    EndAttempt(Open(s), Broken)
+  }
+
+  // `n` dry breaks in a row, while the budget allows them.
+  function DryBreaks(s: State, n: nat): State
+    requires s.status.Following? && s.att.None? && s.failed + n < ATTEMPTS
+    ensures DryBreaks(s, n).status.Following? && DryBreaks(s, n).att.None?
+    ensures DryBreaks(s, n).failed == s.failed + n
+    ensures DryBreaks(s, n).resumes == s.resumes + n
+    decreases n
+  {
+    if n == 0 then s else DryBreaks(DryBreak(s), n - 1)
+  }
+
+  lemma DryBreaksSafe(s: State, n: nat)
+    requires Inv(s) && s.status.Following? && s.att.None? && s.failed + n < ATTEMPTS
+    ensures Inv(DryBreaks(s, n))
+    decreases n
+  {
+    if n > 0 {
+      OpenSafe(s);
+      EndAttemptSafe(Open(s), Broken);
+      DryBreaksSafe(DryBreak(s), n - 1);
+    }
+  }
+
+  // Dry breaks from the start of the loop, or from any state with a count of
+  // zero: each of the first ten leaves the loop running and adds one resume,
+  // and the eleventh ends it. The follow fails with ten resumes more than
+  // before the first break.
+  lemma ElevenDryBreaksEndIt(s: State)
+    requires Inv(s) && s.status.Following? && s.att.None? && s.failed == 0
+    ensures forall n: nat :: n <= 10 ==>
+              DryBreaks(s, n).status.Following? && DryBreaks(s, n).failed == n
+              && DryBreaks(s, n).resumes == s.resumes + n
+    ensures Inv(DryBreaks(s, 10))
+    ensures DryBreak(DryBreaks(s, 10)).status.OutOfBudget?
+    ensures DryBreak(DryBreaks(s, 10)).failed == ATTEMPTS
+    ensures DryBreak(DryBreaks(s, 10)).resumes == s.resumes + 10
+  {
+    DryBreaksSafe(s, 10);
+  }
+
+  // The last step alone, from any state of the loop with a count of ten: the
+  // next dry break ends the follow and adds no resume.
   lemma EleventhDryBreakEndsIt(s: State)
     requires Inv(s) && s.status.Following? && s.att.None? && s.failed == 10
     ensures EndAttempt(Open(s), Broken).status.OutOfBudget?

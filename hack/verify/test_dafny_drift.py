@@ -30,6 +30,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -219,6 +220,13 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(digest(a, "f"), digest(a.replace("Doc.", "Other."), "f"))
         self.assertNotEqual(digest(a, "f"), digest(a.replace("return 1", "return 2"), "f"))
 
+    def test_a_docstring_and_a_comment_on_one_line_are_both_cut(self):
+        a = 'def f(): """Doc."""; return 1  # c1\n'
+        self.assertEqual(digest(a, "f"), dafny_drift._digest(["def f(): ; return 1"]))
+        self.assertEqual(digest(a, "f"), digest(a.replace("# c1", "# another, longer"), "f"))
+        self.assertEqual(digest(a, "f"), digest(a.replace("Doc.", "Other text."), "f"))
+        self.assertNotEqual(digest(a, "f"), digest(a.replace("return 1", "return 2"), "f"))
+
     def test_a_class_ignores_the_docstrings_of_its_methods(self):
         a = 'class C:\n    """One."""\n\n    def m(self):\n        """Two."""\n        return 1\n'
         b = a.replace("One.", "Uno.").replace("Two.", "Dos.")
@@ -243,6 +251,25 @@ class Fingerprint(unittest.TestCase):
         source = "def f():\n    return 1\n\n\ndef f():\n    return 2\n"
         self.assertEqual(digest(source, "f"), digest(source.replace("return 1", "return 0"), "f"))
         self.assertNotEqual(digest(source, "f"), digest(source.replace("return 2", "return 3"), "f"))
+
+    def test_a_separator_that_python_does_not_count_keeps_the_line(self):
+        # str.splitlines splits on these. ast and tokenize do not.
+        for sep in ("\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            for a in (
+                f'def f():\n    x = "a{sep}b"\n    return 1  # why\n',
+                f'X = "a{sep}b"  # one\n\n\ndef f():\n    return 1  # why\n',
+            ):
+                self.assertNotEqual(digest(a, "f"), digest(a.replace("return 1", "return 2"), "f"), repr(a))
+                self.assertEqual(digest(a, "f"), digest(a.replace("# why", "# because"), "f"), repr(a))
+
+    def test_each_line_end_that_python_counts_ends_a_line(self):
+        unix = 'X = 1  # one\n\n\ndef f(x="é"): """Doc."""\n\n\ndef g():\n    """Doc.\n    """\n    return 1  # why\n'
+        for end in ("\r\n", "\r"):
+            a = unix.replace("\n", end)
+            for name in ("X", "f", "g"):
+                self.assertEqual(digest(a, name), digest(unix, name), (end, name))
+            self.assertEqual(digest(a, "g"), digest(a.replace("# why", "# because"), "g"), repr(end))
+            self.assertNotEqual(digest(a, "g"), digest(a.replace("return 1", "return 2"), "g"), repr(end))
 
 
 class GoFingerprint(unittest.TestCase):
@@ -295,6 +322,23 @@ class GoFingerprint(unittest.TestCase):
         self.assertNotEqual(edited, GO_SOURCE)
         self.assertEqual(go_decls(edited), self.base)
 
+    def test_a_line_break_that_adds_a_token_changes_it(self):
+        # A limit the README states: the scanner adds `;`, a wrapped list needs a last `,`.
+        for folded, on_lines, name in (
+            ("func f() int { return 1 }", "func f() int {\n\treturn 1\n}", "f"),
+            ("type S struct { a int }", "type S struct {\n\ta int\n}", "S"),
+            ("var v = g(1, 2)", "var v = g(\n\t1,\n\t2,\n)", "v"),
+        ):
+            a, b = go_decls(f"package p\n\n{folded}\n"), go_decls(f"package p\n\n{on_lines}\n")
+            self.assertNotEqual(a[name], b[name], folded)
+        a, b = go_decls("package p\n\nvar v = g(1, 2)\n"), go_decls("package p\n\nvar v = g(1,\n\t2)\n")
+        self.assertEqual(a, b)
+
+    def test_a_directive_is_a_comment(self):
+        # A limit the README states.
+        source = 'package p\n\nimport _ "embed"\n\n//go:embed a.txt\nvar text string\n'
+        self.assertEqual(go_decls(source), go_decls(source.replace("a.txt", "b.txt")))
+
     def test_a_code_change_changes_only_its_declaration(self):
         for old, new, names in (
             ("attempts = 11", "attempts = 12", ["attempts"]),
@@ -327,6 +371,55 @@ class GoFingerprint(unittest.TestCase):
             got = go_decls(GO_SOURCE.replace(old, new))
             moved = sorted(n for n in got if got[n] != self.base.get(n))
             self.assertEqual(moved, names, new)
+
+    def test_a_constant_that_leaves_out_its_value_has_the_fingerprint_of_the_group(self):
+        # No iota: b repeats the expression of a.
+        source = "package p\n\nconst (\n\ta = 1\n\tb\n)\n"
+        base, got = go_decls(source), go_decls(source.replace("a = 1", "a = 2"))
+        self.assertNotEqual(got["a"], base["a"])
+        self.assertNotEqual(got["b"], base["b"])
+
+    def test_a_constant_group_with_iota_in_each_member_is_one_unit(self):
+        # Each member has a value, thus only iota makes the position count.
+        source = "package p\n\nconst (\n\ta = iota\n\tb = 1 << iota\n)\n"
+        base = go_decls(source)
+        got = go_decls(source.replace("\tb = 1", "\tc = iota\n\tb = 1"))
+        self.assertNotEqual(got["a"], base["a"])
+        self.assertNotEqual(got["b"], base["b"])
+
+    def test_a_constant_group_with_each_value_written_has_one_fingerprint_per_member(self):
+        source = "package p\n\nconst (\n\ta = 1\n\tb = 2\n)\n"
+        base, got = go_decls(source), go_decls(source.replace("a = 1", "a = 3"))
+        self.assertNotEqual(got["a"], base["a"])
+        self.assertEqual(got["b"], base["b"])
+
+    def test_the_receiver_type_is_named_without_parentheses_and_type_arguments(self):
+        source = (
+            "package p\n\n"
+            "func (t (*T)) paren() {}\n\n"
+            "func (t (T)) value() {}\n\n"
+            "func (m *Map[K, V]) Get(k K) V { return m.items[k] }\n\n"
+            "func (m Map[K, V]) Len() int { return len(m.items) }\n"
+        )
+        self.assertEqual(sorted(go_decls(source)), ["Map.Get", "Map.Len", "T.paren", "T.value"])
+
+    def test_a_written_semicolon_is_the_one_a_line_end_adds(self):
+        lines = "package p\n\nfunc f() {\n\ta()\n\tb()\n}\n"
+        written = "package p\n\nfunc f() {\n\ta(); b();\n}\n"
+        self.assertEqual(go_decls(lines), go_decls(written))
+
+    def test_each_declaration_of_init_and_of_the_blank_name_counts(self):
+        source = "package p\n\nfunc init() { a() }\n\nvar _ = 1\n\nfunc init() { b() }\n\nvar _ = 2\n"
+        base = go_decls(source)
+        self.assertEqual(sorted(base), ["_", "init"])
+        for old, new, name in (
+            ("a()", "c()", "init"),
+            ("b()", "c()", "init"),
+            ("_ = 1", "_ = 3", "_"),
+            ("_ = 2", "_ = 3", "_"),
+        ):
+            got = go_decls(source.replace(old, new))
+            self.assertEqual([n for n in sorted(got) if got[n] != base[n]], [name], new)
 
     def test_a_group_member_differs_from_the_same_text_under_another_keyword(self):
         a = go_decls("package p\n\nconst (\n\tx = 1\n\ty = 2\n)\n")
@@ -440,6 +533,40 @@ class Check(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("go run ./hack/verify/godecls failed", err)
 
+    def test_go_is_needed_only_when_a_go_file_is_listed(self):
+        with mock.patch.object(dafny_drift.subprocess, "run", side_effect=FileNotFoundError("go")) as run:
+            self.assertEqual(dafny_drift.go_fingerprints([]), {})
+            self.assertEqual(self.run_main(), (0, "Checked 2 modelled symbols in modelled-code.json.\n", ""))
+            run.assert_not_called()
+            (self.root / "pkg" / "code.go").write_text(GO_SOURCE)
+            manifest = json.loads(self.manifest.read_text())
+            manifest["files"]["pkg/code.go"] = {"attempts": {"models": ["b.dfy"]}}
+            text = json.dumps(manifest)
+            self.manifest.write_text(text)
+            for args in ((), ("--update",)):
+                rc, out, err = self.run_main(*args)
+                self.assertEqual((rc, out), (1, ""), args)
+                self.assertIn("  - the manifest lists Go files, and `go` is not on PATH\n", err)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(self.manifest.read_text(), text)
+
+    def test_a_manifest_of_another_shape_fails(self):
+        for text, problem in (
+            ("[]", 'modelled-code.json: no "files" object'),
+            ('"files"', 'modelled-code.json: no "files" object'),
+            ("{}", 'modelled-code.json: no "files" object'),
+            ('{"files": []}', 'modelled-code.json: no "files" object'),
+            ('{"files": "pkg/code.py"}', 'modelled-code.json: no "files" object'),
+            ('{"files": {"pkg/code.py": []}}', "pkg/code.py: is not an object of symbols"),
+            ('{"files": {"pkg/code.py": "LIMIT"}}', "pkg/code.py: is not an object of symbols"),
+        ):
+            self.manifest.write_text(text)
+            for args in ((), ("--update",)):
+                rc, out, err = self.run_main(*args)
+                self.assertEqual((rc, out), (1, ""), text)
+                self.assertIn(f"  - {problem}\n", err)
+            self.assertEqual(self.manifest.read_text(), text)
+
     def test_other_file_types_fail(self):
         (self.root / "pkg" / "code.rs").write_text("fn main() {}\n")
         manifest = json.loads(self.manifest.read_text())
@@ -454,6 +581,37 @@ class Check(unittest.TestCase):
         rc, _, err = self.run_main()
         self.assertEqual(rc, 1)
         self.assertIn("pkg/code.py: listed in modelled-code.json, does not exist", err)
+
+    def test_a_listed_file_must_be_inside_the_root(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name) / "outside.py"
+        outside.write_text(SOURCE)
+        (self.root / "pkg" / "link.py").symlink_to(outside)
+        for rel in (
+            os.path.relpath(outside, self.root),
+            str(outside),
+            "pkg/link.py",
+            "pkg/../pkg/code.py",
+            str(self.code),
+        ):
+            manifest = json.loads(self.manifest.read_text())
+            manifest["files"][rel] = {"LIMIT": {"models": ["a.dfy"]}}
+            text = json.dumps(manifest)
+            self.manifest.write_text(text)
+            for args in ((), ("--update",)):
+                rc, _, err = self.run_main(*args)
+                self.assertEqual(rc, 1, rel)
+                self.assertIn(f"{rel}: listed in modelled-code.json, is not a relative path inside the repository", err)
+            self.assertEqual(self.manifest.read_text(), text)
+
+    def test_a_link_to_a_file_inside_the_root_passes(self):
+        (self.root / "pkg" / "link.py").symlink_to(self.code)
+        manifest = json.loads(self.manifest.read_text())
+        manifest["files"]["pkg/link.py"] = {"LIMIT": {"models": ["a.dfy"]}}
+        self.manifest.write_text(json.dumps(manifest))
+        self.assertEqual(self.run_main("--update")[0], 0)
+        self.assertEqual(self.run_main()[0], 0)
 
     def test_entry_without_fingerprint_fails(self):
         symbols = self.symbols()
@@ -488,12 +646,19 @@ class Check(unittest.TestCase):
         (self.models / "sub").mkdir()
         (self.models / "sub" / "c.dfy").write_text("module C {}\n")
         (self.models / "notes.txt").write_text("text\n")
+        for name in ("axdfy", ".dfy", ".a.dfy", "a.dfy\n"):
+            (self.models / name).write_text("module D {}\n")
         for models, text in (
             ("a.dfy", "names no model"),
             (None, "names no model"),
             (["sub/c.dfy"], "names 'sub/c.dfy', which is not a bare .dfy file name"),
             (["../verify/a.dfy"], "names '../verify/a.dfy', which is not a bare .dfy file name"),
             (["notes.txt"], "names 'notes.txt', which is not a bare .dfy file name"),
+            (["axdfy"], "names 'axdfy', which is not a bare .dfy file name"),
+            ([".dfy"], "names '.dfy', which is not a bare .dfy file name"),
+            ([".a.dfy"], "names '.a.dfy', which is not a bare .dfy file name"),
+            # `$` also matches before a last line end.
+            (["a.dfy\n"], "names 'a.dfy\\n', which is not a bare .dfy file name"),
             ([3], "names 3, which is not a bare .dfy file name"),
             (["a.dfy", "a.dfy"], "names a model twice"),
         ):
@@ -507,7 +672,12 @@ class Check(unittest.TestCase):
         symbols = self.symbols()
         symbols["LIMIT"] = "a.dfy"
         self.write_manifest(symbols)
-        self.assertIn("pkg/code.py: LIMIT is not an object", self.run_main()[2])
+        before = self.manifest.read_text()
+        for args in ((), ("--update",)):
+            rc, out, err = self.run_main(*args)
+            self.assertEqual((rc, out), (1, ""), args)
+            self.assertIn("pkg/code.py: LIMIT is not an object", err)
+        self.assertEqual(self.manifest.read_text(), before)
 
     def test_a_key_that_is_there_twice_fails(self):
         entry = json.dumps(self.symbols()["LIMIT"])
