@@ -1,0 +1,62 @@
+# agent-sandbox driver: acceptance criteria
+
+Status: `AD-1` to `AD-24` are open. The plan is in [README.md](./README.md).
+
+Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request).
+
+Ids run `AD-1` to `AD-24` in document order. The letter in a section title names the group and is
+not part of the id.
+
+## Scope (A)
+
+| ID   | Criterion                                                                                                                                                                            | Status | Tests |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
+| AD-1 | `ate_env_rl` imports nothing from `ate_env_agent_sandbox`, and `hack/verify/layers.py` passes with the new distribution listed under `integrations/`.                                | open   |       |
+| AD-2 | `ate_env_agent_sandbox` depends on `ate-env-rl` and `kubernetes` only. It imports no gRPC stub of `ate-env-api` and no other Agent Sandbox client library.                           | open   |       |
+| AD-3 | A contract suite runs the same tests against the mock driver and against `AgentSandboxDriver` on a fake Kubernetes API. Each criterion of groups C and D names a test of that suite. | open   |       |
+
+## Objects (B)
+
+| ID    | Criterion                                                                                                                                                                                                          | Status | Tests |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
+| AD-4  | `ensure_template` creates one `SandboxTemplate` and one `SandboxWarmPool` with zero replicas for an image and a sandbox type. A second call with the same inputs creates nothing and returns the same template ID. | open   |       |
+| AD-5  | A different image or a different sandbox type gives a different template ID.                                                                                                                                       | open   |       |
+| AD-6  | The rendered pod template has the runtime class, node selector, tolerations, resource limits and extra pod settings of the sandbox type, and the task image in the runtime container.                              | open   |       |
+| AD-7  | `warm_pool` and `resize_pool` set the pool's `replicas`; with `wait=True` they return when that many replicas are ready or raise at the timeout. `unwarm_pool` sets zero. `pool_size` returns the ready count.     | open   |       |
+| AD-8  | `acquire` creates one `SandboxClaim` on the pool of the template and returns when the claim names a sandbox and its pod is ready. It raises a start error at `timeout_s` and deletes the claim.                    | open   |       |
+| AD-9  | `release` deletes the claim. A second `release` of the same instance is not an error. `release(recycle=True)` raises `NotImplementedError` and deletes nothing.                                                    | open   |       |
+| AD-10 | Each object the driver creates has the run ID as a label. `reap(run_id)` deletes the claims, pools and templates of that run and no object of a different run.                                                     | open   |       |
+| AD-11 | `verify_teardown` reports each object of the run that is still there after a reap.                                                                                                                                 | open   |       |
+| AD-12 | With a time to live, each claim has `lifecycle.shutdownTime`, and the driver renews it while the instance is held. Without one, the claim has no shutdown time.                                                    | open   |       |
+| AD-13 | With labels configured, each claim and its pod have the labels.                                                                                                                                                    | open   |       |
+
+## Commands (C)
+
+| ID    | Criterion                                                                                                                                                                                                                                     | Status | Tests |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-14 | `exec` returns the exit code of the command, and stdout and stderr as separate strings.                                                                                                                                                       | open   |       |
+| AD-15 | A command that runs past `timeout_s` returns `timed_out=True`, and its process is not in the pod afterward.                                                                                                                                   | open   |       |
+| AD-16 | `cwd` and `env` apply to the command. A missing `argv[0]` raises `CommandStartError`; a shell string with an unknown command exits 127.                                                                                                       | open   |       |
+| AD-17 | `stream_process` yields the output of the process in order and ends when the process exits.                                                                                                                                                   | open   |       |
+| AD-18 | A pod that is deleted, or replaced under the same name (a different UID), raises a lost-sandbox error from `exec`, `write_file` and `read_file_bytes`. An API server failure raises an infrastructure error. Neither returns an `ExecResult`. | open   |       |
+
+## Files (D)
+
+| ID    | Criterion                                                                                                                                                    | Status | Tests |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
+| AD-19 | `write_file` then `read_file_bytes` returns the same bytes for binary content up to the documented limit. Content over the limit raises before any transfer. | open   |       |
+| AD-20 | `read_file_bytes` of a missing path raises the same error class as the Substrate runtime.                                                                    | open   |       |
+
+## Unsupported features (E)
+
+| ID    | Criterion                                                                                                                                          | Status | Tests |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-21 | A fleet configuration that needs suspend, fork or an egress policy fails at preflight with a message that names the feature. No object is created. | open   |       |
+
+## Sandbox types (F)
+
+| ID    | Criterion                                                                                                                                                                  | Status | Tests |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-22 | Each preset (arm64, Kata, Firecracker, GPU, Windows containers, Android) renders the template settings its page documents, and each page states the isolation of the type. | open   |       |
+| AD-23 | A sandbox type with a command form other than `bash -c` runs a string command through that form, and `initialize` uses it too.                                             | open   |       |
+| AD-24 | A sandbox type with a readiness command makes `acquire` wait until the command exits 0, within `timeout_s`.                                                                | open   |       |

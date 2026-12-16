@@ -1,0 +1,203 @@
+# agent-sandbox driver for the fleet SDK
+
+Status: plan, 2026-12-16. Nothing here is on `main`. The criteria are in
+[acceptance-criteria.md](./acceptance-criteria.md) (`AD-`), all open.
+
+## Goal
+
+A program written against the Python fleet SDK (`ate_env_rl.SandboxFleet`, `SandboxHandle`) runs on
+sandbox types that Substrate does not serve: Firecracker and Kata microVMs, GPU shapes, arm64,
+Android and Windows. [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) provides
+these types through the pod template of its `SandboxTemplate`. A new fleet driver creates the Agent
+Sandbox objects and runs commands through the Kubernetes pod exec API.
+
+The change stays behind the client. `ate-env-api`, the guest, the protos and the Go client do not
+change.
+
+## Non-goals
+
+- No change to `ate-env-api`, `ate-env-guest`, the protos or `clients/go`.
+- No change to Substrate or to Agent Sandbox.
+- No coverage for the E2B, Harbor, NeMo Gym, OpenHands and uni-agent integrations. They use the gRPC
+  client, not a fleet driver.
+- No memory suspend, fork, golden snapshot, wake on request, resumable output, port proxy or egress
+  policy by hostname on this driver.
+- No daemon in the sandbox.
+
+## What exists
+
+- `SandboxFleet(driver=...)` accepts a `BackendDriver`
+  ([`backend/base.py`](../../../clients/python/src/ate_env_rl/backend/base.py)). The driver owns the
+  lifecycle: `preflight`, `ensure_template`, `warm_pool`, `unwarm_pool`, `acquire`, `release`,
+  `reap`. The hooks for time to live, labels, pool size and teardown checks are optional.
+- `SandboxHandle` calls only a `RuntimeGuestHook`
+  ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
+  `stream_process`, `write_file`, `read_file_bytes`. The driver returns the hook from
+  `build_runtime`.
+- `ate_env_rl` imports only the standard library, `grpcio` and `protobuf` at module level
+  (`hack/verify/layers.py`). A package with other dependencies is its own distribution under
+  `integrations/`.
+- Agent Sandbox serves `v1beta1` only: `Sandbox` (`agents.x-k8s.io`), and `SandboxTemplate`,
+  `SandboxWarmPool` and `SandboxClaim` (`extensions.agents.x-k8s.io`). The template's pod spec
+  passes to the pod without overrides: runtime class, node selector, tolerations, resource limits,
+  DRA claims and devices. The pod has the name of its `Sandbox`.
+
+## Alternatives
+
+Three ways to put Agent Sandbox behind the fleet SDK. This plan proposes B. The choice is open for
+review.
+
+**A. Import `agent-sandbox-rl`.** The driver wraps the `agent_sandbox_rl` package of the Agent
+Sandbox repository (`examples/agent-sandbox-rl`). That package already writes templates, warm pools
+and claims, and has pre-pull, run isolation, a reaper, placement over more than one cluster, and an
+exec through the pod exec API.
+
+**B. Create the objects directly.** The driver writes `SandboxTemplate`, `SandboxWarmPool` and
+`SandboxClaim` with the `kubernetes` client. The rest of this plan describes B.
+
+**C. Add a service.** A server speaks the env API (`proto/ateenv/v1alpha`) and creates the Agent
+Sandbox objects. Two shapes: a second control plane in `ate-env-api` next to Substrate, or a
+separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as on Substrate.
+
+|                                              | A. Import `agent-sandbox-rl`                                                                                                                    | B. Objects directly                                                               | C. Service                                                                             |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| New code                                     | Smallest: a driver and a runtime                                                                                                                | A driver, a runtime, and the object calls (about 1,000 lines in the package of A) | Largest: `apiservice` uses Substrate types directly and has no control-plane interface |
+| Changes outside the new package              | None                                                                                                                                            | None                                                                              | `ate-env-api` or a new server, manifests, the threat model                             |
+| Dependencies                                 | `agent-sandbox-rl` (version `0.1.0.dev0`, an example with no release, installed from a git path), `k8s-agent-sandbox`, `kubernetes`, `pydantic` | `kubernetes`                                                                      | The Agent Sandbox Go API types or a dynamic client, in the server                      |
+| Exposure to upstream change                  | The Python API of an example, plus the `v1beta1` objects                                                                                        | The `v1beta1` objects only                                                        | The `v1beta1` objects only                                                             |
+| Who can use the new types                    | The Python fleet SDK                                                                                                                            | The Python fleet SDK                                                              | Each client and integration: Go, Python, E2B, Harbor, NeMo Gym, OpenHands, uni-agent   |
+| Credentials                                  | Kubernetes credentials at the caller, with `pods/exec`                                                                                          | Same as A                                                                         | A token for the server; only the server has Kubernetes rights                          |
+| Commands and files                           | Pod exec; the exit code, split streams and the timeout need our own stream code                                                                 | Same as A                                                                         | The guest: resumable output, process handles, the port proxy                           |
+| Authorization, telemetry, time-to-live sweep | Client side only                                                                                                                                | Client side only                                                                  | Server side, as on Substrate                                                           |
+| Windows containers                           | A command form; no daemon                                                                                                                       | Same as A                                                                         | A Windows port of `ate-env-guest`                                                      |
+| Android, a VM in a pod                       | A command prefix and a readiness command                                                                                                        | Same as A                                                                         | Same as A, with the guest next to the VM                                               |
+| Pre-pull, breaker, more than one cluster     | Included                                                                                                                                        | Not in this plan                                                                  | Not in this plan                                                                       |
+| Suspend, fork, wake on request               | Not supported (GKE Pod Snapshots are a possible later option, the package of A has the calls)                                                   | Not supported                                                                     | Not supported; the server refuses by capability                                        |
+
+Why B is the proposal:
+
+- The change stays in one new package. C changes the server before the first sandbox runs.
+- B depends on one released library. A depends on an example that has no release and a long
+  changelog, and it brings a second fleet layer under the env-rl fleet.
+- The runtime is the same work in A and B, because the env-rl command contract needs the exit code,
+  split streams and a timeout that the exec of A does not return.
+
+When to take a different one:
+
+- A, if pre-pull, the breaker or placement over more than one cluster are necessary early. The
+  driver interface is the same, thus B can change to A later with no change for callers.
+- C, if the integrations or the Go client need the new types, or if callers must not hold Kubernetes
+  credentials. The sandbox types and the criteria of groups C to F stay valid; the objects move from
+  the client to the server.
+
+## Design
+
+### One package
+
+`integrations/agent-sandbox/` holds the distribution `ate-env-agent-sandbox` (module
+`ate_env_agent_sandbox`). Its only dependencies are `ate-env-rl` and the `kubernetes` client.
+
+```python
+from ate_env_rl import FleetConfig, SandboxFleet
+from ate_env_agent_sandbox import AgentSandboxDriver, SandboxType
+
+driver = AgentSandboxDriver(
+    namespace="rl-run",
+    sandbox_type=SandboxType.linux(runtime_class="kata-fc"),
+)
+fleet = SandboxFleet(FleetConfig(...), driver=driver)
+```
+
+Three parts:
+
+| Part                 | Role                                                                                                                                                            |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resources`          | Creates, reads and deletes `SandboxTemplate`, `SandboxWarmPool` and `SandboxClaim` objects with the `kubernetes` client. No other Agent Sandbox client library. |
+| `AgentSandboxDriver` | The `BackendDriver`. Maps fleet calls to the objects.                                                                                                           |
+| `PodExecRuntime`     | The `RuntimeGuestHook`. Runs commands and moves files through pod exec.                                                                                         |
+
+### Objects
+
+| Fleet call                                | Objects                                                                                                                                                          |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ensure_template`                         | One `SandboxTemplate` per image, rendered from the sandbox type, and one `SandboxWarmPool` with zero replicas. Names come from a hash of the image and the type. |
+| `warm_pool`, `resize_pool`, `unwarm_pool` | The pool's `replicas`.                                                                                                                                           |
+| `pool_size`                               | The pool's ready count.                                                                                                                                          |
+| `acquire`                                 | One `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID.         |
+| `release`                                 | Deletes the claim. `recycle=True` is refused.                                                                                                                    |
+| `reap`, `verify_teardown`                 | Each object has the run ID as a label. A reap deletes the run's claims, pools and templates.                                                                     |
+| time to live                              | The claim's `lifecycle.shutdownTime`, renewed by the driver.                                                                                                     |
+| labels                                    | Claim labels and the claim's pod metadata.                                                                                                                       |
+
+### Commands and files
+
+`PodExecRuntime` opens the exec stream itself and gives the env-rl contract:
+
+- `ExecResult` with the exit code from the stream's status channel, and separate stdout and stderr.
+- `timeout_s` is enforced on the client. On expiry the runtime ends the process and returns
+  `timed_out=True`.
+- `cwd` and `env` apply through a wrapper command.
+- `write_file` and `read_file_bytes` use the stdin and stdout of an exec, with a documented size
+  limit.
+- A pod that is gone or replaced raises a lost-sandbox error. An API server failure raises an
+  infrastructure error. Neither becomes an exit code.
+
+### Sandbox types
+
+A `SandboxType` is the pod template settings plus the command form.
+
+| Type               | Template settings                           | Command form                | Notes                                               |
+| ------------------ | ------------------------------------------- | --------------------------- | --------------------------------------------------- |
+| arm64              | node selector for the architecture          | `bash -c`                   | Task images must have an arm64 variant.             |
+| Kata, Firecracker  | runtime class                               | `bash -c`                   |                                                     |
+| GPU                | resource limits or DRA claims               | `bash -c`                   |                                                     |
+| Windows containers | node selector for the OS, keepalive command | `cmd /c` or `pwsh -Command` | Pod exec works on Windows nodes. No daemon to port. |
+| Android            | emulator image, KVM device                  | `adb shell` prefix          | Readiness command: boot complete.                   |
+
+In the env-rl contract a string command means `bash -c`. The runtime maps it to the command form of
+the type. The R2E-Gym and SWE-bench adapters assume bash and stay Linux-only.
+
+Isolation is the isolation of the pod. A Windows container shares the kernel of its node, and a pod
+with a KVM device has more privilege than a gVisor pod. Each type's page states its isolation.
+
+## What does not carry over
+
+| Fleet SDK feature                                           | On this driver                                                                                      |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Suspend, fork, golden snapshots, wake on request            | Not supported. A strategy that parks by suspend fails at preflight.                                 |
+| Output that resumes after a client disconnect               | Not supported. An exec ends with its stream.                                                        |
+| Port proxy                                                  | Not supported.                                                                                      |
+| Egress policy by hostname                                   | Not supported. A task with a policy fails at preflight.                                             |
+| Server-side authorization, telemetry and time-to-live sweep | Not present. The caller holds Kubernetes credentials with rights on the objects and on `pods/exec`. |
+
+## Pull requests
+
+| #   | Content                                                                                                                                                        |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | This plan and the criteria.                                                                                                                                    |
+| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                       |
+| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry. |
+| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                           |
+| 4   | Time to live, labels, `verify_teardown`.                                                                                                                       |
+| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                |
+| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                       |
+| 7   | Windows containers: preset, command form, file transfer, example.                                                                                              |
+
+## Risks
+
+- **API drift.** The driver writes `v1beta1` objects itself. Each Agent Sandbox release can change
+  defaults or fields. The Kind job pins a release, and a bump is its own pull request.
+- **Pod exec at scale.** Each exec is a websocket through the API server. Measure before a large
+  run. A held-open session per sandbox is the known mitigation.
+- **Two drivers, one contract.** Timeouts, exit codes, file limits and lost-sandbox errors must be
+  the same on both drivers. The contract suite of PR 1 is the guard.
+- **Credentials at the client.** This is a different trust model from a token for `ate-env-api`.
+- **Cold start.** An image with no warm replica is a cold pod start. Warm pools cover fixed image
+  sets.
+
+## Open decisions
+
+- Alternative A, B or C (see [Alternatives](#alternatives)). The plan proposes B.
+- Order of the types after arm64.
+- Windows as containers (this plan) or as a VM in a pod.
+- `driver=` only (this plan), or also `FleetConfig(backend="agent-sandbox")` with a lazy import.
