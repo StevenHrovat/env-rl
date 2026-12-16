@@ -692,6 +692,36 @@ A runtime that needs a Linux capability, such as a daemon that starts processes 
 container that runs as root. `ate-env manifest template --help` lists the default set and the
 accepted names; [docs/security/threat-model.md](docs/security/threat-model.md) has the limits.
 
+A template keeps the memory of an environment across a suspend: its processes continue on the next
+call. For a workload that cannot take a memory checkpoint, `--snapshot-fidelity rootfs` keeps the
+root filesystem only, and the environment boots again on the first call after a suspend (#216
+reports a process that holds a GPU device as such a workload; no GPU pool was tested).
+`--golden-snapshot disabled` turns off the golden snapshot of the template, and each new environment
+then boots from the image. What an environment has after `ate-env suspend` and the next call, on GKE
+with gVisor (#216):
+
+| | `memory` (the default) | `rootfs` |
+|---|---|---|
+| A file on the root filesystem (`/`, `/root`) | kept | kept |
+| A file in a tmpfs (`/tmp`) | kept | lost |
+| A background process | kept | gone |
+| `/proc/uptime` | continues | starts again |
+| `ate-env get` | same environment, `running` | same environment, `running` |
+
+The result is the same with the golden snapshot enabled and disabled. With `rootfs`:
+
+- `ate-env get` does not show that the environment booted again: the status and the actor uid are
+  the same.
+- `ate-env fork` suspends its source, so the source boots again too, and each copy starts with the
+  files of the root filesystem and no process.
+- `--mode local` suspends were not tested.
+
+A template that `ate-env-api` derives for a `--rootfs-image` gets both settings from its base when
+it is created. One that exists keeps its own: to change it, delete the base and its derived
+templates (`<base>-<12 hex digits>`), then register the base again. Substrate's third fidelity,
+`volumes`, is refused: the template has no durable volume, and a suspend of such an environment
+fails and leaves it `crashed`.
+
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is
 [`examples/runtime-layers/demo.sh`](examples/runtime-layers/demo.sh).

@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest template` takes `--snapshot-fidelity memory|rootfs` and
+  `--golden-snapshot enabled|disabled`, and renders the template's
+  `snapshotConfig.preferredFidelity` and `goldenSnapshotConfig.mode` from
+  them. With `rootfs`, an environment boots again on the first call after a
+  suspend, with the files of its root filesystem and without its processes or
+  the files in `/tmp`; a fork does the same to its source and its copies. Use
+  it for a workload that cannot take a memory checkpoint. Without the flags
+  the template is unchanged (#216).
 - `FleetConfig.time_to_live_s` (`clients/python`): sets an environment time to
   live (minimum 90 s, `ate_env_rl.config.MIN_TIME_TO_LIVE_S`, up to
   `ate_env_rl.config.MAX_TIME_TO_LIVE_S`) on every cold and warm create and
