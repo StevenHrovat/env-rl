@@ -22,16 +22,19 @@
 // backend/_ttl.py (_TtlRenewalController). Spec:
 // ../../fleet-sdk/acceptance-criteria.md (FL-41, FL-42, FL-45, FL-48).
 //
-// As in the other warm-pool models, each action is the code between two
-// awaits, for one event loop. A call into the controller that the driver
-// awaits (track, restore, the removal for a teardown, the removal before a
-// delete) is an action of its own: it lands after any number of other
-// actions, with the values the driver read before the await.
+// As in the other warm-pool models, each action is the code of the driver
+// between two awaits, on the driver's event loop. A call into the controller
+// that the driver awaits (track, restore, the removal for a teardown, the
+// removal before a delete) is an action of its own: it lands after any
+// number of other actions, with the values the driver read before the await.
+// That is the case where the controller runs on a loop of its own. The
+// README lists what the model leaves out of that case.
 //
 // `entries` is the controller's table: an actor in it is renewed. `torn` is a
 // ghost set: the actors a reap took in its snapshot, and the actors a call
 // gave up (owned under WARM_POOL_RUN_ID, or sent to a delete) because a
-// teardown ran since the call started.
+// teardown ran since the call started. `held` is a ghost set: the actors a
+// caller holds.
 //
 //   STOPPED   a torn actor is renewed only while a removal for it is still
 //             on its way. Once the removal lands, the actor never enters
@@ -41,7 +44,16 @@
 //             release call in flight, or has a removal on its way. The
 //             controller renews nothing the driver has forgotten
 //   STATE     a renewed actor in the pool, in a warm claim before its get()
-//             returns, or in a warm_pool call is in state `pooled`
+//             returns, or in a warm_pool call is in state `pooled`. A renewed
+//             actor that a caller holds (after acquire or a warm claim, until
+//             its release or delete starts) is in state `held`, with the run
+//             that owns it, or with no run under WARM_POOL_RUN_ID (FL-45)
+//
+// The three properties are safety properties. That the driver tracks each
+// actor it creates and restores each entry after a failed delete (the other
+// half of FL-41 and FL-42) is not an invariant here: the witnesses at the end
+// show it for one acquire, one warm_pool call, one failed delete and one
+// failed release.
 
 module WarmPoolTtl {
 
@@ -67,7 +79,14 @@ module WarmPoolTtl {
   // A release or a _delete_unpooled in flight: _teardowns and _ttl_reap_seq
   // as read at the start, whether remove_for_delete_async ran, and the entry
   // it took.
-  datatype Del = Del(run: Run, t: nat, gen: nat, landed: bool, removed: Option<Entry>, restore: bool)
+  // `held`: a caller held the actor at the start.
+  datatype Del = Del(run: Run, t: nat, gen: nat, landed: bool, removed: Option<Entry>, restore: bool,
+                     ghost held: bool)
+
+  // The run a held entry carries: none under WARM_POOL_RUN_ID.
+  function RunOf(r: Run): Option<Run> {
+    if r == WARM then None else Some(r)
+  }
 
   datatype State = State(
     owned: map<Actor, Run>,       // _owned_actors, with each actor's run id
@@ -85,6 +104,7 @@ module WarmPoolTtl {
     deleting: map<Actor, Del>,    // in _delete_unpooled
     removing: set<Actor>,         // a removal before a delete after a teardown, on its way
     ghost torn: set<Actor>,
+    ghost held: set<Actor>,
     ghost used: set<Actor>        // every actor id ever made
   )
 
@@ -125,6 +145,21 @@ module WarmPoolTtl {
   ghost predicate StateOk(s: State) {
     forall a :: a in s.entries && (a in s.pool || a in s.claiming || a in s.warming) ==>
       s.entries[a] == Entry(Pooled, None)
+  }
+
+  // FL-45: the entry of an actor a caller holds, and each call on its way
+  // for it, has state `held` and the run of the owner. A release keeps that
+  // entry, or took it, until it ends.
+  ghost predicate HeldOk(s: State) {
+    && s.held <= s.owned.Keys
+    && s.held !! s.pool && s.held !! s.claiming.Keys && s.held !! s.deleting.Keys
+    && (forall a :: a in s.held && a in s.entries ==> s.entries[a] == Entry(Held, RunOf(s.owned[a])))
+    && (forall op :: op in s.tracks && op.a in s.held ==>
+          op.state.Held? && op.run == RunOf(s.owned[op.a]))
+    && (forall a :: a in s.releasing && s.releasing[a].held ==>
+          && (a in s.entries ==> s.entries[a] == Entry(Held, RunOf(s.releasing[a].run)))
+          && (s.releasing[a].removed.Some? ==>
+                s.releasing[a].removed.v == Entry(Held, RunOf(s.releasing[a].run))))
   }
 
   // A call on its way to the controller.
@@ -182,7 +217,7 @@ module WarmPoolTtl {
   }
 
   ghost predicate Inv(s: State) {
-    && Stopped(s) && Owned(s) && StateOk(s) && Flights(s)
+    && Stopped(s) && Owned(s) && StateOk(s) && HeldOk(s) && Flights(s)
     && (forall op :: op in s.tracks ==> OpOk(s, op))
     && (forall a :: a in s.deleting ==> DelOk(s, a, s.deleting[a]))
     && (forall a :: a in s.releasing ==> DelOk(s, a, s.releasing[a]))
@@ -195,11 +230,12 @@ module WarmPoolTtl {
   // goes under WARM_POOL_RUN_ID and is tracked with no run (AC-15.10). The
   // track call is on its way.
   function AcquireOwn(s: State, a: Actor, r: Run, reaped: bool): State
-    requires a !in s.used && r != WARM
+    requires a !in s.used
   {
-    s.(owned := s.owned[a := if reaped then WARM else r],
-       tracks := s.tracks + {TrackOp(a, Held, if reaped then None else Some(r), s.rseq)},
-       used := s.used + {a})
+    var owner := if reaped then WARM else r;
+    s.(owned := s.owned[a := owner],
+       tracks := s.tracks + {TrackOp(a, Held, RunOf(owner), s.rseq)},
+       held := s.held + {a}, used := s.used + {a})
   }
 
   // _track_on_loop and _restore_on_loop: refuse a stale call, else renew.
@@ -261,7 +297,8 @@ module WarmPoolTtl {
     requires a in s.owned && a !in s.pool && a !in s.claiming && a !in s.deleting
     requires a !in s.removing && !HasOp(s, a)
   {
-    s.(deleting := s.deleting[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, restore)])
+    s.(deleting := s.deleting[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, restore, a in s.held)],
+       held := s.held - {a})
   }
 
   // remove_for_delete_async lands and returns the entry.
@@ -300,8 +337,8 @@ module WarmPoolTtl {
     requires a in s.owned && a !in s.pool && a !in s.claiming && a !in s.deleting
     requires a !in s.removing && !HasOp(s, a)
   {
-    s.(owned := s.owned - {a},
-       releasing := s.releasing[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, true)])
+    s.(owned := s.owned - {a}, held := s.held - {a},
+       releasing := s.releasing[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, true, a in s.held)])
   }
 
   // recycle: suspend() returned with no teardown since the pop. Pool the
@@ -314,18 +351,23 @@ module WarmPoolTtl {
        entries := if a in s.entries then s.entries[a := Entry(Pooled, None)] else s.entries)
   }
 
-  // recycle cancelled in suspend(): _return_popped. After a teardown the
-  // actor goes under WARM_POOL_RUN_ID and remove_nowait takes it out of
-  // renewal at once.
+  // recycle cancelled in suspend(): _return_popped, in its lock hold. After
+  // a teardown the actor goes under WARM_POOL_RUN_ID, and remove_nowait is
+  // on its way: the handler reads _may_pool again in a second lock hold and
+  // then makes the call (RemovalLands). With no teardown the caller holds
+  // the actor again. A reap between the two lock holds takes the actor in
+  // its snapshot; the remove_nowait that follows is then one more removal of
+  // an entry, as in Expire.
   function RecycleCancelled(s: State, a: Actor): State
     requires a in s.releasing && !s.releasing[a].landed
   {
     var d := s.releasing[a];
     if MayPool(s, d.t) then
-      s.(releasing := s.releasing - {a}, owned := s.owned[a := d.run])
+      s.(releasing := s.releasing - {a}, owned := s.owned[a := d.run],
+         held := if d.held then s.held + {a} else s.held)
     else
       s.(releasing := s.releasing - {a}, owned := s.owned[a := WARM],
-         entries := s.entries - {a}, torn := s.torn + {a})
+         removing := s.removing + {a}, torn := s.torn + {a})
   }
 
   // The delete path: remove_for_delete_async lands.
@@ -352,6 +394,7 @@ module WarmPoolTtl {
     if MayPool(s, d.t) then
       var run := if d.run == WARM || d.removed.None? || d.removed.v.state.Pooled? then None else Some(d.run);
       s.(releasing := s.releasing - {a}, owned := s.owned[a := d.run],
+         held := if d.held then s.held + {a} else s.held,
          tracks := if d.removed.Some? then s.tracks + {TrackOp(a, d.removed.v.state, run, d.gen)}
                    else s.tracks)
     else
@@ -384,6 +427,7 @@ module WarmPoolTtl {
     if MayPool(s, s.claiming[a]) then
       var run := if runReaped || r == WARM then None else Some(r);
       s.(claiming := s.claiming - {a}, owned := s.owned[a := if runReaped then WARM else r],
+         held := s.held + {a},
          entries := if a in s.entries then s.entries[a := Entry(Held, run)] else s.entries)
     else if a in s.owned then
       s.(claiming := s.claiming - {a}, torn := s.torn + {a}, removing := s.removing + {a})
@@ -434,7 +478,7 @@ module WarmPoolTtl {
   function ReapDeleted(s: State, g: nat, a: Actor): State
     requires g in s.reaps && s.reaps[g].landed && a in s.reaps[g].targets
   {
-    s.(owned := s.owned - {a})
+    s.(owned := s.owned - {a}, held := s.held - {a})
   }
 
   // The reap returns: one more teardown.
@@ -457,7 +501,7 @@ module WarmPoolTtl {
     && s.owned == map[] && s.pool == {} && s.reaps == map[] && s.entries == map[]
     && s.tracks == {} && s.warming == map[] && s.claiming == map[]
     && s.releasing == map[] && s.deleting == map[] && s.removing == {}
-    && s.torn == {} && s.used == {}
+    && s.torn == {} && s.held == {} && s.used == {}
   }
 
   lemma InitSafe(s: State)
@@ -482,7 +526,7 @@ module WarmPoolTtl {
   }
 
   lemma AcquireOwnSafe(s: State, a: Actor, r: Run, reaped: bool)
-    requires Inv(s) && a !in s.used && r != WARM
+    requires Inv(s) && a !in s.used
     ensures Inv(AcquireOwn(s, a, r, reaped))
   {
     Frame(s, AcquireOwn(s, a, r, reaped));
@@ -793,13 +837,29 @@ module WarmPoolTtl {
     assert DelOk(s, a, s.deleting[a]);
   }
 
+  // The same for a release whose delete fails.
+  lemma NoRestoreOfTornRelease(s: State, a: Actor)
+    requires Inv(s) && a in s.releasing && s.releasing[a].landed && a in s.torn
+    ensures ReleaseFail(s, a).tracks == s.tracks
+  {
+    assert DelOk(s, a, s.releasing[a]);
+  }
+
+  // STATE for a warm claim (FL-45): once get() returns with no teardown
+  // since the pop, a renewed actor is held for the run that owns it.
+  lemma ClaimedIsHeld(s: State, a: Actor, r: Run, runReaped: bool)
+    requires Inv(s) && a in s.claiming && MayPool(s, s.claiming[a])
+    ensures var t := ClaimOk(s, a, r, runReaped);
+            a in t.entries ==> t.entries[a] == Entry(Held, RunOf(t.owned[a]))
+  {}
+
   // A track that was on its way across the reap of its run is refused.
   // Run 1 acquires actor 5 and the track call is on its way. Run 1's reap
   // takes its snapshot and its removal lands. Then the track lands: the
   // controller refuses it, and actor 5 is not renewed.
   lemma LateTrackWitness()
   {
-    var s0 := State(map[], {}, 0, 0, map[], map[], 0, map[], {}, map[], map[], map[], map[], {}, {}, {});
+    var s0 := Empty();
     assert Init(s0);
     var op := TrackOp(5, Held, Some(1), 0);
     var s1 := AcquireOwn(s0, 5, 1, false);
@@ -817,7 +877,7 @@ module WarmPoolTtl {
   // removal takes the entry out.
   lemma EarlyTrackWitness()
   {
-    var s0 := State(map[], {}, 0, 0, map[], map[], 0, map[], {}, map[], map[], map[], map[], {}, {}, {});
+    var s0 := Empty();
     var op := TrackOp(5, Held, Some(1), 0);
     var s1 := AcquireOwn(s0, 5, 1, false);
     assert s1.tracks == {op};
@@ -828,5 +888,101 @@ module WarmPoolTtl {
     assert s3.reaps[1].targets == {5};
     var s4 := ReapRemovalLands(s3, 1);
     assert 5 !in s4.entries;
+  }
+
+  ghost function Empty(): State {
+    State(map[], {}, 0, 0, map[], map[], 0, map[], {}, map[], map[], map[], map[], {}, {}, {}, {})
+  }
+
+  // A warm_pool call creates actor 7 and tracks it as pooled. Run 2 claims
+  // it: the entry is held for run 2. Run 2 releases it and the recycle pools
+  // it: the entry is pooled again.
+  lemma PoolCycleWitness()
+  {
+    var s0 := Empty();
+    var s1 := WarmCreated(s0, 7, 0);
+    var op := TrackOp(7, Pooled, None, 0);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.entries == map[7 := Entry(Pooled, None)] && s2.tracks == {};
+    assert !HasOp(s2, 7);
+    var s3 := WarmCommit(s2, 7, WARM);
+    assert s3.pool == {7};
+    var s4 := ClaimPop(s3, 7);
+    var s5 := ClaimOk(s4, 7, 2, false);
+    assert s5.entries[7] == Entry(Held, Some(2)) && s5.owned[7] == 2 && 7 in s5.held;
+    assert !HasOp(s5, 7);
+    var s6 := ReleaseStart(s5, 7);
+    var s7 := RecycleDone(s6, 7);
+    assert s7.entries[7] == Entry(Pooled, None) && s7.pool == {7} && s7.held == {};
+  }
+
+  // A delete of actor 5 fails. With no teardown since its start the entry
+  // goes back, with no run (the actor is now under WARM_POOL_RUN_ID). With
+  // the reap of run 1 in between, no restore goes out.
+  lemma FailedDeleteWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 5);
+    var s3 := DeleteStart(s2, 5, true);
+    var s4 := DeleteRemove(s3, 5);
+    assert s4.deleting[5].removed == Some(Entry(Held, Some(1))) && 5 !in s4.entries;
+
+    var back := DeleteFail(s4, 5);
+    assert back.tracks == {TrackOp(5, Held, None, 0)} && back.owned[5] == WARM;
+
+    var s5 := ReapSnapshot(s4, 1);
+    assert s5.reaps[1].targets == {5};
+    var s6 := ReapRemovalLands(s5, 1);
+    var s7 := DeleteFail(s6, 5);
+    assert s7.tracks == {} && 5 !in s7.entries;
+  }
+
+  // The same for a release whose delete fails: the entry goes back for run
+  // 1, or after a reap the actor goes under WARM_POOL_RUN_ID with no entry.
+  lemma FailedReleaseWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 5);
+    var s3 := ReleaseStart(s2, 5);
+    var s4 := ReleaseRemove(s3, 5);
+    assert s4.releasing[5].removed == Some(Entry(Held, Some(1)));
+
+    var back := ReleaseFail(s4, 5);
+    assert back.tracks == {TrackOp(5, Held, Some(1), 0)} && back.owned[5] == 1 && 5 in back.held;
+
+    var s5 := ReapSnapshot(s4, 1);
+    assert s5.reaps[1].targets == {};
+    var s6 := ReleaseFail(s5, 5);
+    assert s6.tracks == {} && 5 !in s6.entries && s6.owned[5] == WARM && 5 in s6.torn;
+  }
+
+  // A recycle of actor 5 is cancelled in suspend() after the reap of its
+  // run ended. The reap did not see the actor (the release had popped it),
+  // so its entry is still there. The actor goes under WARM_POOL_RUN_ID and
+  // remove_nowait takes the entry out.
+  lemma RecycleCancelledAfterTeardownWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 5);
+    var s3 := ReleaseStart(s2, 5);
+    var s4 := ReapSnapshot(s3, 1);
+    assert s4.reaps[1].targets == {};
+    var s5 := ReapRemovalLands(s4, 1);
+    var s6 := ReapEnd(s5, 1);
+    assert 5 in s6.entries && s6.reaps == map[];
+    var s7 := RecycleCancelled(s6, 5);
+    assert s7.owned[5] == WARM && 5 in s7.torn && 5 in s7.removing && 5 in s7.entries;
+    var s8 := RemovalLands(s7, 5);
+    assert 5 !in s8.entries && s8.removing == {};
   }
 }

@@ -231,6 +231,12 @@
           "warm_pool_ttl.dfy"
         ],
         "sha256": "70937e12b19256e59d4b897cb575c6542458e9dd45b8fa520d886f9449ad953e"
+      },
+      "_loop_running": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "529a5ffbc5574e686e793a8d872bd3882ce30ce626d85335d98ccdf0c3520352"
       }
     },
     "clients/python/src/ate_env_rl/follow.py": {
@@ -437,6 +443,75 @@
           "warm_pool_ttl.dfy"
         ],
         "sha256": "6458243109430fb8af50cbee586f8ec5cd7c39d2c7bc48fca59c2b58a773dacf"
+      },
+      "_TtlRenewalController._call_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "86ccee0822df91947bb8ac03e8a171624f92e3c9b12aeb3d50967f58b299a321"
+      },
+      "_TtlRenewalController.track_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "6b5de3311aec414d998d429c1b16e8c01b41ab5cd078ff179c4a69decab3a74a"
+      },
+      "_TtlRenewalController.set_state_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "29f0cb0d304707359052724e6da007a0051742db2a6d957bb7c7776141027cd7"
+      },
+      "_TtlRenewalController.remove_for_delete_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "09f1972e1084e7496c416ab4ad389b618a816329942cc5f2c53d1a7ea862f63f"
+      },
+      "_TtlRenewalController.remove_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "4313fb12e45d304d5b3914a7fa2c7c8058b490f62ea3eeec4cb6df65cc1b5578"
+      },
+      "_TtlRenewalController.restore_after_failed_delete_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "f07b96e2a96ac5cd06d9518f7ee3b6e40d71849dbb6f36daa56cb78966c3bd60"
+      },
+      "_TtlRenewalController.restore_after_failed_delete_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "cf53cf0b52333eeb6c07aa19da1498f4aa0f77784701f85d142824008c986e0d"
+      },
+      "_TtlRenewalController.report_warm_claim_not_found_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "22cb5c0ea196c72f2ed7eba96b890bda19b01c22a6cebe70ed27adfdc1a8c56a"
+      },
+      "_TtlRenewalController._apply_dead_loop_teardown": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "8b79fd5a947552a9ca75c695f9ed359e283ca815e4b8b40e2e0b32ba5dcfbe9b"
+      },
+      "_TtlRenewalController.remove_for_teardown_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "269a47d993803a95717bf833a2ed4b39b3dfd0aa95aba391625bed9c3c050c0d"
+      }
+    },
+    "clients/python/src/ate_env_rl/config.py": {
+      "WARM_POOL_RUN_ID": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "25baa75089501bde7467f56d791b0c65e81acd49b1dfdcf402f4f64eaeaf56e3"
       }
     }
   }
