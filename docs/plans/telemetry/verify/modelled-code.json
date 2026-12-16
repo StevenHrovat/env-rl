@@ -7,11 +7,23 @@
         ],
         "sha256": "bc9184b9f6bbaeb7c95f0915751ee68ae1b9a697d99f979a1f97da4dc501c0f6"
       },
-      "_RESERVED_FAMILIES": {
+      "_FAMILY_RE": {
         "models": [
           "telemetry.dfy"
         ],
-        "sha256": "7c9eb230b15fb09cbf4bae3227b981ae67943f99a45c307f5e0b9b9c4979f30a"
+        "sha256": "8b05cc91c55513acd2deae34b00791d3f77a27935f9242be8d116b53f227c89a"
+      },
+      "_ARCH_MARKERS": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "c7272337e45b2b0ebefb1c6fd644050ba79fadc7fc4ce7d94f86b1cdd75a4d4b"
+      },
+      "_ESCAPED_FAMILY_RE": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "1a794371b8fcb4a0167542a8b7e02eb6a206d73efc1128c7e3cf0f70a525b518"
       },
       "_bounded_family": {
         "models": [
@@ -94,7 +106,8 @@
       },
       "SubstrateBackendDriver._count_teardown": {
         "models": [
-          "warm_pool_generations.dfy"
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy"
         ],
         "sha256": "311e6749f8f47446b31a10f0c5f1d001a26dcaef9dd5c7cb2e3917d24e583974"
       },
