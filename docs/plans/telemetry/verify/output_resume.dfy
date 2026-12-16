@@ -50,9 +50,11 @@
 //   WAIT      the wait is the lower bound after a window end, and after a
 //             break it is twice the wait before it (the lower bound when the
 //             attempt delivered a message), up to the upper bound
-//   RESUMES   the resume count is the number of breaks after which the follow
-//             opened again: a window end and the break that ends the budget
-//             do not count
+//   RESUMES   the resume count is the number of breaks that passed the budget
+//             check. The code counts the break before the backoff, thus a
+//             break whose backoff the caller then cancels counts too, with
+//             no reopen after it. A window end and the break that ends the
+//             budget do not count
 //   RECEIVED  the byte count a ProcessLostError reports is the bytes kept
 //   PROGRESS  the flag an attempt reports is set exactly when the client read
 //             a message on it: any message, of either stream or the exit
@@ -123,7 +125,8 @@ module OutputResume {
     else 0
   }
 
-  // RESUMES: the breaks after which the follow opened again.
+  // RESUMES: the breaks that passed the budget check. The follow opens again
+  // after each of them unless Cancel ends its backoff.
   function Reopens(h: seq<Ended>): nat {
     if h == [] then 0
     else Reopens(h[..|h| - 1])
@@ -311,12 +314,14 @@ module OutputResume {
         if failed >= ATTEMPTS then
           s.(att := None, failed := failed, wait := wait, status := OutOfBudget, history := h)
         else
-          // Sleep `wait`, then double it up to the bound.
+          // Count the resume, sleep `wait`, then double it up to the bound.
+          // The count comes before the sleep (out.resumes++, out.resumes += 1).
           s.(att := None, failed := failed, resumes := s.resumes + 1, history := h,
              wait := if wait * 2 <= s.maxWait then wait * 2 else s.maxWait)
   }
 
-  // The caller's cancel, or a closed channel, during a backoff.
+  // The caller's cancel, or a closed channel, during a backoff. The break
+  // before it is already in `resumes`.
   function Cancel(s: State): State
     requires s.status.Following? && s.att.None?
   {
@@ -672,6 +677,8 @@ module OutputResume {
     var s8 := EndAttempt(Open(s7), Unresumable);
     assert s8.status.Stopped? && s8.resumes == 4;
     assert Cancel(s7).status.Stopped?;
+    // A cancel during the backoff after the fourth break: that break counts.
+    assert Cancel(s6).status.Stopped? && Cancel(s6).resumes == 4;
   }
 
   // The wait doubles from 50 up to the bound of 2000 and stays there.

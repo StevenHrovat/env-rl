@@ -85,8 +85,9 @@ keeps the invariant, which holds seven properties:
 - WAIT: the wait equals `WaitAfter(history)`: the lower bound after a window end, and after a break
   twice the wait before it (the lower bound when the attempt delivered a message), up to the upper
   bound.
-- RESUMES: the resume count equals `Reopens(history)`: the breaks after which the follow opened
-  again. A window end and the break that ends the budget do not count.
+- RESUMES: the resume count equals `Reopens(history)`: the breaks that passed the budget check. Both
+  clients count the break before the backoff. Thus a break whose backoff the caller cancels counts
+  too, with no reopen after it. A window end and the break that ends the budget do not count.
 - RECEIVED: the byte count that a `ProcessLostError` reports is the number of bytes kept.
 - PROGRESS: the flag that an attempt reports is set exactly when the client read a message on it
   (`delivered > 0`): a message of either stream or the exit message, with or without bytes, as
@@ -99,7 +100,8 @@ and before the client read them, then a reopen that delivers them once and sets 
 that point starts the count and the wait again), then a stream failure after the exit message.
 `WaitFromPastTheEndWitness`: a follow from an offset past the end of both spools. `LostExitWitness`:
 an exit message lost on the wire. `ResetWitness`: a break after a stderr message and a window end
-start the count and the wait again. `WaitCapWitness`: the wait doubles to its upper bound.
+start the count and the wait again, and a cancel during a backoff keeps the resume of the break
+before it. `WaitCapWitness`: the wait doubles to its upper bound.
 
 ## Run
 
