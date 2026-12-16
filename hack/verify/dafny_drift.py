@@ -69,7 +69,7 @@ MANIFEST = Path("docs/plans/telemetry/verify/modelled-code.json")
 GODECLS = "./hack/verify/godecls"
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-_MODEL_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy$")
+_MODEL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy")
 # The line ends that ast and tokenize count. str.splitlines counts more (\f, \v, U+2028).
 _LINE_END = re.compile(r"\r\n|\n|\r")
 
@@ -197,7 +197,7 @@ def _entry_problem(entry: object) -> str | None:
     if not isinstance(models, list) or not models:
         return "names no model"
     for model in models:
-        if not isinstance(model, str) or not _MODEL_NAME.match(model):
+        if not isinstance(model, str) or not _MODEL_NAME.fullmatch(model):
             return f"names {model!r}, which is not a bare .dfy file name"
     if len(set(models)) != len(models):
         return "names a model twice"

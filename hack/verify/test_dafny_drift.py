@@ -513,6 +513,8 @@ class Check(unittest.TestCase):
             (["sub/c.dfy"], "names 'sub/c.dfy', which is not a bare .dfy file name"),
             (["../verify/a.dfy"], "names '../verify/a.dfy', which is not a bare .dfy file name"),
             (["notes.txt"], "names 'notes.txt', which is not a bare .dfy file name"),
+            # `$` also matches before a last line end.
+            (["a.dfy\n"], "names 'a.dfy\\n', which is not a bare .dfy file name"),
             ([3], "names 3, which is not a bare .dfy file name"),
             (["a.dfy", "a.dfy"], "names a model twice"),
         ):
