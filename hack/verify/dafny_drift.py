@@ -27,12 +27,13 @@ This script fails when:
   3. an entry names a model that does not exist, or names none;
   4. a .dfy file in the directory is named by no entry;
   5. the manifest has a key twice, or an entry that is not
-     `{"models": ["<name>.dfy", ...], "sha256": "..."}`.
+     `{"models": ["<name>.dfy", ...], "sha256": "..."}`;
+  6. a listed file is not a relative path inside the repository.
 
 On 1, read the named models against the new code and change a model when the
 behavior it describes changed. Then run this script with --update and commit
 the manifest with the code change. The diff of the manifest shows a reviewer
-that modelled code changed. --update writes nothing while 2 to 5 fail.
+that modelled code changed. --update writes nothing while 2 to 6 fail.
 
 A Python symbol is `f`, `CONST`, `Class.method` or `Class.CONST`. Its
 fingerprint is the SHA-256 of its source lines with comments, docstrings,
@@ -42,8 +43,12 @@ A change of layout (a wrapped line) does not.
 A Go symbol is a top-level `f`, `Type.method` (the receiver's type without
 `*`), or a constant, variable or type, alone or in a group.
 hack/verify/godecls reads Go files with go/parser and gives the SHA-256 of
-the declaration's tokens, thus comments and layout keep it. A member of a
-constant group that uses iota has the fingerprint of the full group.
+the declaration's tokens, thus comments, blank lines and indentation keep it.
+A line break changes it where Go adds a semicolon or the wrap needs a last
+comma: `func f() int { return 1 }` and its form on three lines differ. A
+directive (`//go:embed`) is a comment, thus a change of it keeps the
+fingerprint. A member of a constant group that uses iota or leaves out a
+value has the fingerprint of the full group.
 
 Standard library only, and no Dafny: the Go CI job runs it
 (`make verify-dafny-drift`). A manifest that lists a Go file needs `go`.
@@ -69,7 +74,9 @@ MANIFEST = Path("docs/plans/telemetry/verify/modelled-code.json")
 GODECLS = "./hack/verify/godecls"
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-_MODEL_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy$")
+_MODEL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy")
+# The line ends that ast and tokenize count. str.splitlines counts more (\f, \v, U+2028).
+_LINE_END = re.compile(r"\r\n|\n|\r")
 
 
 def _target_names(target: ast.expr) -> list[str]:
@@ -113,7 +120,7 @@ def _digest(lines: list[str]) -> str:
 
 def fingerprint(source: str, node: ast.stmt) -> str:
     """SHA-256 of the node's lines without comments, docstrings and blank lines."""
-    lines = source.splitlines()
+    lines = _LINE_END.split(source)
     first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
     last = node.end_lineno or node.lineno
 
@@ -123,7 +130,8 @@ def fingerprint(source: str, node: ast.stmt) -> str:
 
     # Per line, the character ranges that are not code. None is the line end.
     cuts: dict[int, list[tuple[int, int | None]]] = {}
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+    # newline=None: a bare \r ends a line for readline too, as it does for ast.
+    for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline):
         if tok.type == tokenize.COMMENT:
             cuts.setdefault(tok.start[0], []).append((tok.start[1], None))
     for sub in ast.walk(node):
@@ -194,11 +202,19 @@ def _entry_problem(entry: object) -> str | None:
     if not isinstance(models, list) or not models:
         return "names no model"
     for model in models:
-        if not isinstance(model, str) or not _MODEL_NAME.match(model):
+        if not isinstance(model, str) or not _MODEL_NAME.fullmatch(model):
             return f"names {model!r}, which is not a bare .dfy file name"
     if len(set(models)) != len(models):
         return "names a model twice"
     return None
+
+
+def _inside(root: Path, rel: str) -> bool:
+    """`rel` is a relative path without `..` that stays in `root`, also through a link."""
+    path = Path(rel)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    return (root / path).resolve().is_relative_to(root.resolve())
 
 
 def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
@@ -216,7 +232,9 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
     listed: dict[str, Path] = {}
     for rel, symbols in files.items():
         path = root / rel
-        if not path.is_file():
+        if not _inside(root, rel):
+            problems.append(f"{rel}: listed in {manifest_path.name}, is not a relative path inside the repository")
+        elif not path.is_file():
             problems.append(f"{rel}: listed in {manifest_path.name}, does not exist")
         elif path.suffix not in (".py", ".go"):
             problems.append(f"{rel}: only .py and .go files can be listed")

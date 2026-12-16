@@ -149,17 +149,21 @@ the Go CI job, no Dafny needed) fails when:
 - a listed file or symbol no longer exists;
 - an entry names no model, or a model that does not exist;
 - a `.dfy` file here is named by no entry;
-- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory.
+- the manifest has a key twice, or `models` is not a list of `.dfy` file names of this directory;
+- a listed file is not a relative path inside the repository (no `..`, no link that leaves it).
 
 For Python, the fingerprint covers the symbol's source lines without comments, docstrings, blank
 lines and trailing whitespace. A change of only those keeps it. A change of layout does not.
 
 For Go, [hack/verify/godecls](../../../../hack/verify/godecls/main.go) reads the file with
-`go/parser` and the fingerprint covers the tokens of the declaration. Comments and layout are not
-tokens, thus a change of only those keeps it. Each name of a declaration with more than one name
-(`a, b = 1, 2`) has the same fingerprint. In a constant group that uses `iota` or leaves out a
-value, each member has the fingerprint of the full group, because its value depends on the members
-before it. A manifest that lists a Go file needs `go` on `PATH`.
+`go/parser` and the fingerprint covers the tokens of the declaration. Comments, blank lines and
+indentation are not tokens, thus a change of only those keeps it. A line break changes it where Go
+adds a semicolon or the wrap needs a last comma: `func f() int { return 1 }` and its form on three
+lines differ. A directive (`//go:embed`, `//go:build`) is a comment, thus a change of it keeps the
+fingerprint. Each name of a declaration with more than one name (`a, b = 1, 2`) has the same
+fingerprint. In a constant group that uses `iota` or leaves out a value, each member has the
+fingerprint of the full group, because its value depends on the members before it. A manifest that
+lists a Go file needs `go` on `PATH`.
 
 When the check fails on a changed symbol:
 
