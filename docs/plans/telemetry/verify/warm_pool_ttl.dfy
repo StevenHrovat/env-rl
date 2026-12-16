@@ -79,7 +79,9 @@ module WarmPoolTtl {
   // A release or a _delete_unpooled in flight: _teardowns and _ttl_reap_seq
   // as read at the start, whether remove_for_delete_async ran, and the entry
   // it took.
-  // `held`: a caller held the actor at the start.
+  // `held`: a caller held the actor at the start of a release, which gives
+  // the actor back to the caller when it ends with no teardown and no
+  // delete. A _delete_unpooled never does, so DeleteStart records false.
   datatype Del = Del(run: Run, t: nat, gen: nat, landed: bool, removed: Option<Entry>, restore: bool,
                      ghost held: bool)
 
@@ -292,12 +294,14 @@ module WarmPoolTtl {
 
   // ------------------------------------------------------- _delete_unpooled
   // Read _teardowns and _ttl_reap_seq. `restore` is false for a background
-  // delete, which never restores.
+  // delete, which never restores. No caller holds the actor from here on:
+  // the driver deletes an actor that it gave up, and a delete that fails
+  // leaves the actor under WARM_POOL_RUN_ID for a reap.
   function DeleteStart(s: State, a: Actor, restore: bool): State
     requires a in s.owned && a !in s.pool && a !in s.claiming && a !in s.deleting
     requires a !in s.removing && !HasOp(s, a)
   {
-    s.(deleting := s.deleting[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, restore, a in s.held)],
+    s.(deleting := s.deleting[a := Del(s.owned[a], s.teardowns, s.rseq, false, None, restore, false)],
        held := s.held - {a})
   }
 
@@ -893,7 +897,7 @@ module WarmPoolTtl {
   }
 
   // The same calls in the other order: the track lands first, and the reap's
-  // removal takes the entry out.
+  // removal takes the entry out. The reap then deletes the actor and ends.
   lemma EarlyTrackWitness()
   {
     var s0 := Empty();
@@ -907,6 +911,10 @@ module WarmPoolTtl {
     assert s3.reaps[1].targets == {5};
     var s4 := ReapRemovalLands(s3, 1);
     assert 5 !in s4.entries;
+    var s5 := ReapDeleted(s4, 1, 5);
+    assert s5.owned == map[] && s5.held == {} && s5.entries == map[];
+    var s6 := ReapEnd(s5, 1);
+    assert s6.reaps == map[] && s6.teardowns == 2 && 5 in s6.torn;
   }
 
   ghost function Empty(): State {
@@ -1008,6 +1016,98 @@ module WarmPoolTtl {
     assert s5.reaps[1].targets == {} && !MayPool(s5, 0);
     var s6 := Expire(s5, 5);
     assert 5 !in s6.entries && s6.owned[5] == 1 && 5 in s6.held && 5 !in s6.torn;
+  }
+
+  // A recycle of actor 5 of run 1 is cancelled in suspend() with no
+  // teardown since the release popped it. The caller holds the actor again
+  // under run 1, the entry stays, and no removal is on its way.
+  lemma RecycleCancelledNoTeardownWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 5);
+    var s3 := ReleaseStart(s2, 5);
+    assert s3.held == {} && 5 !in s3.owned && s3.releasing[5].held;
+    var s4 := RecycleCancelled(s3, 5);
+    assert 5 in s4.held && s4.owned[5] == 1 && s4.releasing == map[];
+    assert s4.entries[5] == Entry(Held, Some(1)) && s4.removing == {} && s4.torn == {};
+  }
+
+  // A delete and a release of actor 5 that land: the entry is gone, and the
+  // driver forgets the actor.
+  lemma DeletedWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 5);
+
+    var d3 := DeleteStart(s2, 5, true);
+    var d4 := DeleteRemove(d3, 5);
+    var d5 := DeleteGone(d4, 5);
+    assert d5.owned == map[] && d5.entries == map[] && d5.deleting == map[] && d5.held == {};
+
+    var r3 := ReleaseStart(s2, 5);
+    var r4 := ReleaseRemove(r3, 5);
+    var r5 := ReleaseGone(r4, 5);
+    assert r5.owned == map[] && r5.entries == map[] && r5.releasing == map[] && r5.held == {};
+  }
+
+  // The ends of a warm actor that no caller gets. Actor 7 is in the pool
+  // and renewed as pooled. A claim whose get() fails puts it back: the entry
+  // stays pooled. A claim whose get() answers NotFound drops the entry and
+  // the actor. A claim whose get() fails after the reap of run 1 started
+  // gives the actor up: its entry leaves with the reap's removal or with
+  // the removal before its delete.
+  lemma WarmClaimEndsWitness()
+  {
+    var s1 := WarmCreated(Empty(), 7, 0);
+    var op := TrackOp(7, Pooled, None, 0);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 7);
+    var s3 := WarmCommit(s2, 7, WARM);
+    var s4 := ClaimPop(s3, 7);
+    assert s4.pool == {} && s4.claiming == map[7 := 0];
+
+    var back := ClaimFail(s4, 7, false);
+    assert back.pool == {7} && back.claiming == map[] && back.entries[7] == Entry(Pooled, None);
+
+    var gone := ClaimNotFound(s4, 7);
+    assert gone.entries == map[] && gone.owned == map[] && gone.claiming == map[];
+
+    var t5 := ReapSnapshot(s4, 1);
+    assert 7 in s4.owned && s4.owned[7] == WARM;
+    assert t5.reaps[1].targets == {7};
+    var t6 := ClaimFail(t5, 7, true);
+    assert t6.pool == {} && t6.owned[7] == WARM && 7 in t6.removing && 7 in t6.torn;
+    var t7 := RemovalLands(t6, 7);
+    assert 7 !in t7.entries;
+  }
+
+  // A warm_pool call whose suspend() fails. With no teardown since its plan
+  // the driver owns actor 7 under WARM_POOL_RUN_ID and the entry stays until
+  // the delete. After a teardown no track went out, and the removal before
+  // the delete is on its way.
+  lemma WarmAbandonedWitness()
+  {
+    var s1 := WarmCreated(Empty(), 7, 0);
+    var op := TrackOp(7, Pooled, None, 0);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.tracks == {} && !HasOp(s2, 7);
+    var s3 := WarmAbandoned(s2, 7);
+    assert s3.owned[7] == WARM && s3.warming == map[] && s3.pool == {} && s3.removing == {};
+    assert s3.entries[7] == Entry(Pooled, None);
+
+    var t1 := ReapSnapshot(Empty(), 1);
+    var t2 := WarmCreated(t1, 7, 0);
+    assert t2.tracks == {} && !HasOp(t2, 7);
+    var t3 := WarmAbandoned(t2, 7);
+    assert t3.owned[7] == WARM && 7 in t3.torn && t3.removing == {7} && t3.entries == map[];
   }
 
   // A recycle of actor 5 is cancelled in suspend() after the reap of its

@@ -92,12 +92,18 @@ that it restores each entry after a failed delete (the other half of FL-41 and F
 show that for single traces only.
 
 `LateTrackWitness` and `EarlyTrackWitness` verify the two orders of a track call and the removal of
-its run's reap. `PoolCycleWitness` follows one actor from `warm_pool` through a claim and a recycle
-and reads its state at each step. `FailedDeleteWitness` and `FailedReleaseWitness` show that the
-entry goes back after a failed delete, and that it does not after a reap.
+its run's reap; the second follows the reap to its end. `PoolCycleWitness` follows one actor from
+`warm_pool` through a claim and a recycle and reads its state at each step. `FailedDeleteWitness`
+and `FailedReleaseWitness` show that the entry goes back after a failed delete, and that it does not
+after a reap or after a background delete. `DeletedWitness` shows a delete and a release that land.
+`WarmClaimEndsWitness` and `WarmAbandonedWitness` show the ends of a warm actor that no caller gets:
+a claim that fails, a claim that finds the actor gone, and a `warm_pool` call whose suspend fails,
+with and without a teardown. `RecycleCancelledNoTeardownWitness` shows that a recycle cancelled with
+no teardown gives the actor back to its caller with its entry.
 `RecycleCancelledAfterTeardownWitness` shows the removal after a recycle that is cancelled once a
 teardown ran. `RecycleCancelledOtherRunReapWitness` shows a cancelled recycle whose entry leaves
-renewal when the reap of another run starts before the handler reads `_may_pool` again.
+renewal when the reap of another run starts before the handler reads `_may_pool` again. Each of the
+25 actions is in one witness or more.
 
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
