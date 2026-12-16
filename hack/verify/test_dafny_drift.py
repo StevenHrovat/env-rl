@@ -244,6 +244,25 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(digest(source, "f"), digest(source.replace("return 1", "return 0"), "f"))
         self.assertNotEqual(digest(source, "f"), digest(source.replace("return 2", "return 3"), "f"))
 
+    def test_a_separator_that_python_does_not_count_keeps_the_line(self):
+        # str.splitlines splits on these. ast and tokenize do not.
+        for sep in ("\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            for a in (
+                f'def f():\n    x = "a{sep}b"\n    return 1  # why\n',
+                f'X = "a{sep}b"  # one\n\n\ndef f():\n    return 1  # why\n',
+            ):
+                self.assertNotEqual(digest(a, "f"), digest(a.replace("return 1", "return 2"), "f"), repr(a))
+                self.assertEqual(digest(a, "f"), digest(a.replace("# why", "# because"), "f"), repr(a))
+
+    def test_each_line_end_that_python_counts_ends_a_line(self):
+        unix = 'X = 1  # one\n\n\ndef f(x="é"): """Doc."""\n\n\ndef g():\n    """Doc.\n    """\n    return 1  # why\n'
+        for end in ("\r\n", "\r"):
+            a = unix.replace("\n", end)
+            for name in ("X", "f", "g"):
+                self.assertEqual(digest(a, name), digest(unix, name), (end, name))
+            self.assertEqual(digest(a, "g"), digest(a.replace("# why", "# because"), "g"), repr(end))
+            self.assertNotEqual(digest(a, "g"), digest(a.replace("return 1", "return 2"), "g"), repr(end))
+
 
 class GoFingerprint(unittest.TestCase):
     NAMES = (

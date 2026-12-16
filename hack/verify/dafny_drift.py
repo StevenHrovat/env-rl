@@ -70,6 +70,8 @@ GODECLS = "./hack/verify/godecls"
 
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.dfy$")
+# The line ends that ast and tokenize count. str.splitlines counts more (\f, \v, U+2028).
+_LINE_END = re.compile(r"\r\n|\n|\r")
 
 
 def _target_names(target: ast.expr) -> list[str]:
@@ -113,7 +115,7 @@ def _digest(lines: list[str]) -> str:
 
 def fingerprint(source: str, node: ast.stmt) -> str:
     """SHA-256 of the node's lines without comments, docstrings and blank lines."""
-    lines = source.splitlines()
+    lines = _LINE_END.split(source)
     first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
     last = node.end_lineno or node.lineno
 
@@ -123,7 +125,8 @@ def fingerprint(source: str, node: ast.stmt) -> str:
 
     # Per line, the character ranges that are not code. None is the line end.
     cuts: dict[int, list[tuple[int, int | None]]] = {}
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+    # newline=None: a bare \r ends a line for readline too, as it does for ast.
+    for tok in tokenize.generate_tokens(io.StringIO(source, newline=None).readline):
         if tok.type == tokenize.COMMENT:
             cuts.setdefault(tok.start[0], []).append((tok.start[1], None))
     for sub in ast.walk(node):
