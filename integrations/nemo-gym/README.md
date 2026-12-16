@@ -321,7 +321,7 @@ Gym's `preserve_background_services=True` is an ordinary `exec` here, and that i
 service that a command starts in the background keeps running after the command returns, also
 past the command's `timeout_s`. Redirect the stdout and stderr of the service, as Gym requires
 on each provider (`nohup server > /tmp/server.log 2>&1 < /dev/null &`). With a guest from before
-#PRNUM, a background process that keeps the command's stdout or stderr open holds the command until
+#235, a background process that keeps the command's stdout or stderr open holds the command until
 its timeout, and the timeout kills the command's process group, the service included. With a newer
 guest the command returns about a quarter of a second after it exits, and the guest drops what the
 service writes to that stdout or stderr later. One sandbox runs at most 10 commands at
