@@ -102,7 +102,9 @@ CI_RUNNER=docker make ci
   `lint-actions-locally` commands are scripts the devShell provides, so with `host` they only work
   inside `nix develop`.
 
-> [!NOTE] Online GitHub Actions security audits (such as ref-version-mismatch and impostor-commit)
+<!-- prettier-ignore -->
+> [!NOTE]
+> Online GitHub Actions security audits (such as ref-version-mismatch and impostor-commit)
 > are covered by the organization's required GitHub Actions scan on pull requests.
 > `make lint-actions-locally` runs zizmor in `--offline` mode alongside actionlint.
 
@@ -151,7 +153,9 @@ Other tools do not consult the Go module graph: `check-pins` validates Nix and c
 against repository manifests, `nix devShell` manages CLI toolchain binaries, and
 `check-substrate-head` manages its own isolated target ref or temporary workspace.
 
-> [!NOTE] **Parent-directory pitfall:** Go searches upward for `go.work` files. A `go.work` file
+<!-- prettier-ignore -->
+> [!NOTE]
+> **Parent-directory pitfall:** Go searches upward for `go.work` files. A `go.work` file
 > placed in a parent directory (such as `~/Projects/rl-substrate/go.work`) will be discovered and
 > applied to all child worktrees automatically. Run `go env GOWORK` to verify which `go.work` file
 > is currently active.

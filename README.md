@@ -113,7 +113,7 @@ Request-path zoom:
 | [`internal/`](./internal) | The packages the binaries are built from: `apiservice` (the gRPC server), `ate` (the Substrate client), `inventory` (fleet inventory snapshot schema), `reporter` (the snapshot writer), `mcp`, `portproxy`, `routertls`, `hostcheck`, `sidecarenv`, `telemetry`, `tool`, `unknownfields`, `benchmarking/*`, and the test doubles and helpers in `internaltest` (`fakecontrol`, `fakerouter`, `synctestrapid`, `testcerts`). |
 | [`proto/ateenv/v1alpha`](./proto/ateenv/v1alpha) | The `ateenv.v1alpha` API: `env.proto` (`EnvironmentService`) and `guest.proto` (`ProcessService`, `FileSystemService`), with the generated Go stubs. |
 | [`proto/testdata/client-parity`](./proto/testdata/client-parity) | Shared Go and Python client conformance vectors (errors, executable names, image refs, metric families, RPC attributes, RPC coverage, semconv, spans). |
-| [`docs/`](./docs) | [Architecture](./docs/architecture.md), [glossary](./docs/glossary.md), [observability](./docs/observability.md), the [metrics reference](./docs/metrics.md), [rootfs images and runtime layers](./docs/rootfs-images/README.md), the [threat model](./docs/security/threat-model.md), [support](./docs/support.md), [releases](./docs/release.md), the [deployment guide](./docs/deployment.md), the [CLI](./docs/cli.md), [API](./docs/api.md), [port proxy](./docs/port-proxy.md) and [MCP](./docs/mcp.md) references, the developer guides in [`docs/dev`](./docs/dev), the maintenance chores in [`docs/chores`](./docs/chores), and the plans in [`docs/plans`](./docs/plans). |
+| [`docs/`](./docs) | [Architecture](./docs/architecture.md), [glossary](./docs/glossary.md), [observability](./docs/observability.md), the [metrics reference](./docs/metrics.md), [rootfs images and runtime layers](./docs/rootfs-images/README.md), the [threat model](./docs/security/threat-model.md), [support](./docs/support.md), [contributing](./docs/contributing.md), [releases](./docs/release.md), the [deployment guide](./docs/deployment.md), the [CLI](./docs/cli.md), [API](./docs/api.md), [port proxy](./docs/port-proxy.md) and [MCP](./docs/mcp.md) references, the developer guides in [`docs/dev`](./docs/dev), the maintenance chores in [`docs/chores`](./docs/chores), and the plans in [`docs/plans`](./docs/plans). |
 | [`hack/`](./hack) | Repository scripts, checks and generators: the CI runners in [`hack/ci`](./hack/ci) (the Kind e2e run, the smoke test, pin and Substrate head checks), release automation in [`hack/release`](./hack/release), license boilerplate, [`hack/verify`](./hack/verify) and `metrics-docs` (renders `docs/metrics.md`). |
 | [`nix/`](./nix), [`flake.nix`](./flake.nix), [`uv.lock`](./uv.lock) | The Nix flake: the `devShell`s, the Python environments built from `uv.lock` (`python.nix`), and the CI scripts `ci-go`, `ci-python`, `ci-e2e` and `ci-release` (`ci.nix`). |
 | [`tests/telemetry`](./tests/telemetry) | The OpenTelemetry collector configuration of the telemetry acceptance run. |
@@ -337,12 +337,9 @@ To report a vulnerability, follow [SECURITY.md](SECURITY.md).
 
 ## Support
 
-This project is licensed under the [Apache 2.0 License](./LICENSE). It is not an officially supported
-Google product, and it is not eligible for the Google Open Source Software Vulnerability Rewards
-Program.
-
-[docs/support.md](./docs/support.md) says which paths the maintainers keep compatible; `examples/`
-is not one of them.
+[docs/support.md](./docs/support.md) explains what supported means for each path. `examples/` is not
+supported. The license and the disclaimer are in [Contributing](#contributing) and
+[Disclaimer](#disclaimer).
 
 ## Contributing
 
