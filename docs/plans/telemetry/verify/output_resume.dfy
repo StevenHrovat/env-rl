@@ -31,7 +31,10 @@
 //
 // `history` is a ghost list of the attempts that ended, each with how it
 // ended and whether it delivered a message. BUDGET, WAIT and RESUMES compare
-// what the code keeps with functions of that list.
+// what the code keeps with functions of that list. An open attempt has two
+// more ghost fields, the number of messages the client read on it and the
+// byte count at its open. PROGRESS compares the code's flag with them, so the
+// list gets a flag that the model checked.
 //
 //   WINDOW    the bytes the client kept on a stream are the spool's bytes from
 //             the first offset to the request offset: no byte is lost,
@@ -51,6 +54,11 @@
 //             opened again: a window end and the break that ends the budget
 //             do not count
 //   RECEIVED  the byte count a ProcessLostError reports is the bytes kept
+//   PROGRESS  the flag an attempt reports is set exactly when the client read
+//             a message on it: any message, of either stream or the exit
+//             message, with or without bytes (`progress = true` after each
+//             read in outputAttempt and _attempt). Thus an attempt that added
+//             a byte to the received count has the flag
 
 module OutputResume {
 
@@ -63,7 +71,9 @@ module OutputResume {
     curErr: nat,          // the guest's outputCursor.stderr
     wire: seq<Msg>,       // sent by the guest, not yet received by the client
     progress: bool,       // the attempt delivered a message
-    exit: bool            // the client has the exit message (out.exit is set)
+    exit: bool,           // the client has the exit message (out.exit is set)
+    ghost delivered: nat,       // the messages the client read on this attempt
+    ghost startReceived: nat    // `received` when the attempt opened
   )
 
   datatype Option<T> = None | Some(v: T)
@@ -185,7 +195,10 @@ module OutputResume {
           && ExitLast(a.wire)
           && (!NoExit(a.wire) ==>
                 s.exited && a.curOut >= |s.spoolOut| && a.curErr >= |s.spoolErr|)
-          && (a.exit ==> a.wire == [] && a.progress && AtEnd(s)))
+          && (a.exit ==> a.wire == [] && a.progress && AtEnd(s))
+          && (a.progress <==> a.delivered > 0)                            // PROGRESS
+          && s.received >= a.startReceived
+          && (s.received > a.startReceived ==> a.progress))
   }
 
   // The counters against the history. Opaque, so the proofs about bytes do
@@ -227,7 +240,7 @@ module OutputResume {
   function Open(s: State): State
     requires s.status.Following? && s.att.None?
   {
-    s.(att := Some(Attempt(s.offOut, s.offErr, [], false, false)))
+    s.(att := Some(Attempt(s.offOut, s.offErr, [], false, false, 0, s.received)))
   }
 
   // outputCursor.send: the next bytes of one spool after the cursor. It sends
@@ -257,13 +270,14 @@ module OutputResume {
 
   // ------------------------------------------------------------- the client
   // on_msg / the onMsg closure: keep the bytes and move the request offset.
-  // After the exit message the client reads no more.
+  // The attempt sets `progress` at each message it reads, before the closure
+  // looks at it. After the exit message the client reads no more.
   function Recv(s: State): State
     requires s.att.Some? && s.att.v.wire != [] && !s.att.v.exit
   {
     var a := s.att.v;
     var m := a.wire[0];
-    var rest := a.(wire := a.wire[1..], progress := true);
+    var rest := a.(wire := a.wire[1..], progress := true, delivered := a.delivered + 1);
     match m
     case Stdout(d) =>
       s.(att := Some(rest), out := s.out + d, offOut := s.offOut + |d|,
@@ -600,6 +614,10 @@ module OutputResume {
     assert s4.att.v.wire == [] + [Stdout([7, 8])] == [Stdout([7, 8])];
     var s5 := Recv(s4);
     assert s5.out == [7, 8] && s5.offOut == 2 && s5.att.v.wire == [];
+    assert s5.att.v.progress && s5.received == 2;
+    // A break here is after a stdout message: the count and the wait start again.
+    var b := EndAttempt(s5, Broken);
+    assert b.failed == 0 && b.wait == 100 && b.resumes == 2;
     var s6 := Recv(SendExit(s5));
     assert s6.att.v.exit && s6.status.Following?;
     var s7 := EndAttempt(s6, Unresumable);
