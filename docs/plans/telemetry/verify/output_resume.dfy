@@ -534,9 +534,13 @@ module OutputResume {
     }
   }
 
-  lemma EndAttemptSafe(s: State, e: End)
-    requires Inv(s) && s.att.Some?
-    ensures Inv(EndAttempt(s, e))
+  // The counters after an attempt ends. A lemma of its own, with only the
+  // facts the counters need: the proof about the history then does not carry
+  // the byte facts of Inv, and the solver does not search through them.
+  lemma EndAttemptCounters(s: State, e: End)
+    requires s.att.Some? && s.status.Following? && Counters(s)
+    requires 0 < s.minWait <= s.maxWait
+    ensures Counters(EndAttempt(s, e))
   {
     reveal Counters();
     var a := s.att.v;
@@ -544,6 +548,13 @@ module OutputResume {
       HistoryStep(s.history, Ended(e, a.progress), s.minWait, s.maxWait);
       WaitInBounds(s.history, s.minWait, s.maxWait);
     }
+  }
+
+  lemma EndAttemptSafe(s: State, e: End)
+    requires Inv(s) && s.att.Some?
+    ensures Inv(EndAttempt(s, e))
+  {
+    EndAttemptCounters(s, e);
   }
 
   lemma CancelSafe(s: State)
