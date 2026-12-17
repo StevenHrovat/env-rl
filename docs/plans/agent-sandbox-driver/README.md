@@ -209,7 +209,21 @@ holds, and `AD-21` does not.
 - `write_file` and `read_file_bytes` use the stdin and stdout of an exec, with a documented size
   limit.
 - A pod that is gone or replaced raises a lost-sandbox error. An API server failure raises an
-  infrastructure error. Neither becomes an exit code.
+  infrastructure error. Neither becomes an exit code (see [Pod identity](#pod-identity)).
+
+### Pod identity
+
+The pod exec API addresses a pod by name and has no precondition on the pod UID. A pod that the
+controller creates again has the name of its `Sandbox`, thus the same name and a new UID.
+
+- `acquire` records the pod UID.
+- `exec`, `stream_process`, `write_file` and `read_file_bytes` do not read the pod before the exec.
+  A call that succeeds makes one API request.
+- When the exec fails to start, or its stream ends with no status, the runtime reads the pod one
+  time. A missing pod or a different UID raises a lost-sandbox error. The same UID raises an
+  infrastructure error.
+
+The window that stays open is in [Risks](#risks).
 
 ### Timeouts
 
@@ -293,6 +307,10 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - **Commands after a lost stream.** A lost exec stream does not end the command. The deadline in the
   sandbox ends it at `timeout_s`. A `stream_process` call has no deadline, thus its process can run
   until the release deletes the pod.
+- **A replaced pod that answers.** The UID check runs only after a failed exec. When a pod is
+  replaced under its name and the next exec succeeds, the command runs in the new pod and returns a
+  normal result. The new pod has none of the earlier state, thus the task usually fails as a scored
+  exit code. A read before each call does not close this window, and it doubles the API requests.
 - **Two drivers, one contract.** Timeouts, exit codes, file limits and lost-sandbox errors must be
   the same on both drivers. The contract suite of PR 1 is the guard.
 - **Credentials at the client.** This is a different trust model from a token for `ate-env-api`.
