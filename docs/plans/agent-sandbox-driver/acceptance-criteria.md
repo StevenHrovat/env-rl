@@ -1,10 +1,10 @@
 # agent-sandbox driver: acceptance criteria
 
-Status: `AD-1` to `AD-24` are open. The plan is in [README.md](./README.md).
+Status: `AD-1` to `AD-30` are open. The plan is in [README.md](./README.md).
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request).
 
-Ids run `AD-1` to `AD-24` in document order. The letter in a section title names the group and is
+Ids run `AD-1` to `AD-30` in document order. The letter in a section title names the group and is
 not part of the id.
 
 ## Scope (A)
@@ -17,18 +17,18 @@ not part of the id.
 
 ## Objects (B)
 
-| ID    | Criterion                                                                                                                                                                                                          | Status | Tests |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
-| AD-4  | `ensure_template` creates one `SandboxTemplate` and one `SandboxWarmPool` with zero replicas for an image and a sandbox type. A second call with the same inputs creates nothing and returns the same template ID. | open   |       |
-| AD-5  | A different image or a different sandbox type gives a different template ID.                                                                                                                                       | open   |       |
-| AD-6  | The rendered pod template has the runtime class, node selector, tolerations, resource limits and extra pod settings of the sandbox type, and the task image in the runtime container.                              | open   |       |
-| AD-7  | `warm_pool` and `resize_pool` set the pool's `replicas`; with `wait=True` they return when that many replicas are ready or raise at the timeout. `unwarm_pool` sets zero. `pool_size` returns the ready count.     | open   |       |
-| AD-8  | `acquire` creates one `SandboxClaim` on the pool of the template and returns when the claim names a sandbox and its pod is ready. It raises a start error at `timeout_s` and deletes the claim.                    | open   |       |
-| AD-9  | `release` deletes the claim. A second `release` of the same instance is not an error. `release(recycle=True)` raises `NotImplementedError` and deletes nothing.                                                    | open   |       |
-| AD-10 | Each object the driver creates has the run ID as a label. `reap(run_id)` deletes the claims, pools and templates of that run and no object of a different run.                                                     | open   |       |
-| AD-11 | `verify_teardown` reports each object of the run that is still there after a reap.                                                                                                                                 | open   |       |
-| AD-12 | With a time to live, each claim has `lifecycle.shutdownTime`, and the driver renews it while the instance is held. Without one, the claim has no shutdown time.                                                    | open   |       |
-| AD-13 | With labels configured, each claim and its pod have the labels.                                                                                                                                                    | open   |       |
+| ID    | Criterion                                                                                                                                                                                                                                                | Status | Tests |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-4  | `ensure_template` creates one `SandboxTemplate` and one `SandboxWarmPool` with zero replicas for an image and a sandbox type. A second call with the same inputs creates nothing and returns the same template ID. The fleet does not call it (`AD-25`). | open   |       |
+| AD-5  | A different image or a different sandbox type gives a different template ID, from `ensure_template` and from the first-use step of `AD-25`.                                                                                                              | open   |       |
+| AD-6  | The rendered pod template has the runtime class, node selector, tolerations, resource limits and extra pod settings of the sandbox type, and the task image in the runtime container.                                                                    | open   |       |
+| AD-7  | `warm_pool` and `resize_pool` set the pool's `replicas`; with `wait=True` they return when that many replicas are ready or raise at the timeout. `unwarm_pool` sets zero. `pool_size` returns the ready count.                                           | open   |       |
+| AD-8  | `acquire` creates one `SandboxClaim` on the pool of the template and returns when the claim names a sandbox and its pod is ready. It raises a start error at `timeout_s` and deletes the claim.                                                          | open   |       |
+| AD-9  | `release` deletes the claim. A second `release` of the same instance is not an error. `release(recycle=True)` raises `NotImplementedError` and deletes nothing.                                                                                          | open   |       |
+| AD-10 | Each object the driver creates has the run ID as a label. `reap(run_id)` deletes the claims, pools and templates of that run and no object of a different run.                                                                                           | open   |       |
+| AD-11 | `verify_teardown` reports each object of the run that is still there after a reap.                                                                                                                                                                       | open   |       |
+| AD-12 | With a time to live, each claim has `lifecycle.shutdownTime`, and the driver renews it while the instance is held. Without one, the claim has no shutdown time.                                                                                          | open   |       |
+| AD-13 | With labels configured, each claim and its pod have the labels.                                                                                                                                                                                          | open   |       |
 
 ## Commands (C)
 
@@ -60,3 +60,14 @@ not part of the id.
 | AD-22 | Each preset (arm64, Kata, Firecracker, GPU, Windows containers, Android) renders the template settings its page documents, and each page states the isolation of the type. | open   |       |
 | AD-23 | A sandbox type with a command form other than `bash -c` runs a string command through that form, and `initialize` uses it too.                                             | open   |       |
 | AD-24 | A sandbox type with a readiness command makes `acquire` wait until the command exits 0, within `timeout_s`.                                                                | open   |       |
+
+## Templates and pools on first use (G)
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                  | Status | Tests |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
+| AD-25 | With `rootfs_image` set and no earlier `ensure_template` call, `warm_pool`, `resize_pool` with more than zero replicas, and `acquire` create the `SandboxTemplate` and the `SandboxWarmPool` of `(template_id, rootfs_image, sandbox type)` when they are missing, then do their own work. | open   |       |
+| AD-26 | Repeated calls and concurrent calls with one key create each object one time. `AlreadyExists` from the API server is not an error. After the first success, a call makes no API request for the first-use step.                                                                            | open   |       |
+| AD-27 | `ensure_template(env)` returns the template name that the first-use step gives for `env.image`. A later call with that name as `template_id` and no `rootfs_image` uses the same template and pool.                                                                                        | open   |       |
+| AD-28 | With no `rootfs_image`, `template_id` names a `SandboxTemplate` that exists. The driver creates the pool only. A missing template raises an error that names it, and the driver creates nothing. `reap` does not delete that template.                                                     | open   |       |
+| AD-29 | `unwarm_pool` and `pool_size` for a key with no pool create nothing. `pool_size` returns 0.                                                                                                                                                                                                | open   |       |
+| AD-30 | A first-use step that must create an object, with no run ID in the call and none at construction, raises before any write.                                                                                                                                                                 | open   |       |

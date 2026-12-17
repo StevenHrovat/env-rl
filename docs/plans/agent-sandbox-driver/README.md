@@ -30,6 +30,13 @@ change.
   ([`backend/base.py`](../../../clients/python/src/ate_env_rl/backend/base.py)). The driver owns the
   lifecycle: `preflight`, `ensure_template`, `warm_pool`, `unwarm_pool`, `acquire`, `release`,
   `reap`. The hooks for time to live, labels, pool size and teardown checks are optional.
+- The fleet does not call `ensure_template`. `SandboxFleet._ensure_template_for_image` maps an image
+  to `(template_id, rootfs_image)` in the client:
+  `(FleetConfig.template or "default-template", image)`, or
+  `(FleetConfig.image_templates[image], None)`. A task with `Task.template` gives
+  `(Task.template, None)`. The fleet passes the pair to `warm_pool`, `resize_pool`, `unwarm_pool`,
+  `pool_size` and `acquire`. `AsyncSandboxFleet` uses the same mapping.
+- `warm_pool` and `acquire` receive the run ID. `resize_pool`, `unwarm_pool` and `pool_size` do not.
 - `SandboxHandle` calls only a `RuntimeGuestHook`
   ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
   `stream_process`, `write_file`, `read_file_bytes`. The driver returns the hook from
@@ -118,16 +125,48 @@ Three parts:
 
 ### Objects
 
-| Fleet call                                | Objects                                                                                                                                                          |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ensure_template`                         | One `SandboxTemplate` per image, rendered from the sandbox type, and one `SandboxWarmPool` with zero replicas. Names come from a hash of the image and the type. |
-| `warm_pool`, `resize_pool`, `unwarm_pool` | The pool's `replicas`.                                                                                                                                           |
-| `pool_size`                               | The pool's ready count.                                                                                                                                          |
-| `acquire`                                 | One `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID.         |
-| `release`                                 | Deletes the claim. `recycle=True` is refused.                                                                                                                    |
-| `reap`, `verify_teardown`                 | Each object has the run ID as a label. A reap deletes the run's claims, pools and templates.                                                                     |
-| time to live                              | The claim's `lifecycle.shutdownTime`, renewed by the driver.                                                                                                     |
-| labels                                    | Claim labels and the claim's pod metadata.                                                                                                                       |
+| Fleet call                 | Objects                                                                                                                                                                           |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `warm_pool`, `resize_pool` | The first-use step (below), then the pool's `replicas`.                                                                                                                           |
+| `unwarm_pool`              | Zero `replicas` on a pool that exists. It creates nothing.                                                                                                                        |
+| `pool_size`                | The pool's ready count, or 0 with no pool. It creates nothing.                                                                                                                    |
+| `acquire`                  | The first-use step, then one `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID. |
+| `ensure_template`          | The first-use step for the image of the `EnvironmentSpec`. It returns the template name.                                                                                          |
+| `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                     |
+| `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label. A reap deletes the run's claims, pools and templates.                                                                   |
+| time to live               | The claim's `lifecycle.shutdownTime`, renewed by the driver.                                                                                                                      |
+| labels                     | Claim labels and the claim's pod metadata.                                                                                                                                        |
+
+### Templates and pools on first use
+
+The fleet never calls `ensure_template` (see [What exists](#what-exists)). Thus the driver must not
+depend on it. `warm_pool`, `resize_pool` with more than zero replicas, and `acquire` run one
+first-use step before their own work. `ensure_template` runs the same step and nothing else.
+
+The key of the step is `(template_id, rootfs_image, sandbox type)`:
+
+- **With `rootfs_image`.** The driver renders one `SandboxTemplate` for the image from the sandbox
+  type. The template name comes from a hash of the three values. `template_id` is the base name of
+  the fleet (`FleetConfig.template` or `default-template`). It is an input of the hash only, and no
+  object with that name is necessary.
+- **Without `rootfs_image`.** `template_id` is the name of a `SandboxTemplate` that exists in the
+  namespace. This is the path of `FleetConfig.image_templates`, of `Task.template`, and of a name
+  that `ensure_template` returned. The driver does not create, change or delete that template. A
+  missing template raises an error that names it.
+
+In both cases the driver creates one `SandboxWarmPool` with zero replicas for the template. The pool
+has the name of its template.
+
+- The step is idempotent. `AlreadyExists` from the API server is success. The step never changes the
+  `replicas` of a pool that exists.
+- The driver records each key that it has ensured. Later calls with the key make no API request for
+  the step. Concurrent first calls for one key create each object one time.
+- `ensure_template(env)` uses `env.image` as `rootfs_image` and `default-template` as `template_id`.
+  A later call with the returned name and no `rootfs_image` uses the same template and pool.
+- `AgentSandboxDriver(run_id=...)` is optional. A step that must create an object uses the run ID of
+  the call, or the run ID of the constructor. With neither, the step raises before it writes. This
+  is the case of `SandboxFleet.set_pool_replicas` on a new image, because `resize_pool` has no run
+  ID.
 
 ### Commands and files
 
