@@ -203,13 +203,44 @@ holds, and `AD-21` does not.
 `PodExecRuntime` opens the exec stream itself and gives the env-rl contract:
 
 - `ExecResult` with the exit code from the stream's status channel, and separate stdout and stderr.
-- `timeout_s` is enforced on the client. On expiry the runtime ends the process and returns
-  `timed_out=True`.
+- `timeout_s` ends the command in the sandbox and returns `timed_out=True` (see
+  [Timeouts](#timeouts)).
 - `cwd` and `env` apply through a wrapper command.
 - `write_file` and `read_file_bytes` use the stdin and stdout of an exec, with a documented size
   limit.
 - A pod that is gone or replaced raises a lost-sandbox error. An API server failure raises an
   infrastructure error. Neither becomes an exit code.
+
+### Timeouts
+
+The pod exec API has no call that signals or ends the remote process. A closed exec stream does not
+end it reliably, and it does not end its children. Thus the runtime does not use the stream to end a
+command. The sandbox ends it, in two steps:
+
+1. **Deadline in the sandbox.** The wrapper command starts the command, records its ID, and ends it
+   at `timeout_s`. The wrapper reports the expiry apart from the exit code of the command.
+2. **Second exec from the client.** The client waits `timeout_s` plus a short grace period for the
+   exec status. With no status, the runtime runs a second exec that ends the command by the recorded
+   ID, then closes the stream. The call returns `timed_out=True` when the second exec succeeds, and
+   raises an infrastructure error when it fails.
+
+A `stream_process` iterator that the caller closes before the process exits uses step 2.
+
+| Command form                                   | How the command ends                                                                                                                                                 | What `AD-15` promises                                                                                            | Out of scope                                                                                             |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `bash -c` (arm64, Kata, Firecracker, GPU)      | The wrapper makes the command the leader of a new process group. At the deadline it sends `SIGKILL` to the group. The second exec sends `SIGKILL` to the same group. | No process of the group is in the pod. This is the rule of the Substrate guest, which signals the process group. | A process that left the group (its own session, a daemon).                                               |
+| `cmd /c`, `pwsh -Command` (Windows containers) | A PowerShell wrapper starts the command and waits. At the deadline it ends the process tree (`taskkill /T /F`). The second exec does the same by process ID.         | The command and the children that the tree walk finds are gone.                                                  | A child whose parent exited before the kill. An image without PowerShell has no deadline in the sandbox. |
+| `adb shell` (Android)                          | The `bash -c` rule applies to the `adb` client in the pod. On the device, the command runs under the device's `timeout` with `SIGKILL`.                              | The `adb` client is gone from the pod, and the command is gone from the device.                                  | Children of the command on the device.                                                                   |
+
+The wrapper needs `bash` in a Linux image, which the string command contract needs already. It uses
+`setsid` when the image has it, and bash job control otherwise.
+
+To verify in the contract tests and the Kind job, before these are facts:
+
+- The second exec sees the process IDs of the first exec, on runc and on Kata.
+- The Windows tree kill ends each child, and the base images have PowerShell (PR 7).
+- The device ends the command when the `adb` client ends, and the device's `timeout` is in each
+  supported system image (PR 6).
 
 ### Sandbox types
 
@@ -234,7 +265,7 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 | Fleet SDK feature                                           | On this driver                                                                                                              |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Suspend, fork, golden snapshots, wake on request            | Not supported. No fleet strategy needs them. `recycle` is refused.                                                          |
-| Output that resumes after a client disconnect               | Not supported. An exec ends with its stream.                                                                                |
+| Output that resumes after a client disconnect               | Not supported. Output after a lost stream is lost. The command can continue in the pod (see [Risks](#risks)).               |
 | Port proxy                                                  | Not supported.                                                                                                              |
 | Egress policy by hostname                                   | Not supported. A fleet or a loaded task with a policy fails at preflight (PR 1a). A call with a policy fails in the driver. |
 | Server-side authorization, telemetry and time-to-live sweep | Not present. The caller holds Kubernetes credentials with rights on the objects and on `pods/exec`.                         |
@@ -259,6 +290,9 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   defaults or fields. The Kind job pins a release, and a bump is its own pull request.
 - **Pod exec at scale.** Each exec is a websocket through the API server. Measure before a large
   run. A held-open session per sandbox is the known mitigation.
+- **Commands after a lost stream.** A lost exec stream does not end the command. The deadline in the
+  sandbox ends it at `timeout_s`. A `stream_process` call has no deadline, thus its process can run
+  until the release deletes the pod.
 - **Two drivers, one contract.** Timeouts, exit codes, file limits and lost-sandbox errors must be
   the same on both drivers. The contract suite of PR 1 is the guard.
 - **Credentials at the client.** This is a different trust model from a token for `ate-env-api`.

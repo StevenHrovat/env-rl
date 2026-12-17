@@ -1,10 +1,10 @@
 # agent-sandbox driver: acceptance criteria
 
-Status: `AD-1` to `AD-32` are open. The plan is in [README.md](./README.md).
+Status: `AD-1` to `AD-37` are open. The plan is in [README.md](./README.md).
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request).
 
-Ids run `AD-1` to `AD-32` in document order. The letter in a section title names the group and is
+Ids run `AD-1` to `AD-37` in document order. The letter in a section title names the group and is
 not part of the id.
 
 ## Scope (A)
@@ -35,7 +35,7 @@ not part of the id.
 | ID    | Criterion                                                                                                                                                                                                                                     | Status | Tests |
 | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
 | AD-14 | `exec` returns the exit code of the command, and stdout and stderr as separate strings.                                                                                                                                                       | open   |       |
-| AD-15 | A command that runs past `timeout_s` returns `timed_out=True`, and its process is not in the pod afterward.                                                                                                                                   | open   |       |
+| AD-15 | A command that runs past `timeout_s` returns `timed_out=True`, and its process is not in the pod afterward. `AD-33` to `AD-37` state the mechanism and the limit of each command form.                                                        | open   |       |
 | AD-16 | `cwd` and `env` apply to the command. A missing `argv[0]` raises `CommandStartError`; a shell string with an unknown command exits 127.                                                                                                       | open   |       |
 | AD-17 | `stream_process` yields the output of the process in order and ends when the process exits.                                                                                                                                                   | open   |       |
 | AD-18 | A pod that is deleted, or replaced under the same name (a different UID), raises a lost-sandbox error from `exec`, `write_file` and `read_file_bytes`. An API server failure raises an infrastructure error. Neither returns an `ExecResult`. | open   |       |
@@ -78,3 +78,13 @@ not part of the id.
 | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
 | AD-31 | Core (PR 1a): the preflight of `SandboxFleet` and of `AsyncSandboxFleet` calls `BackendDriver.check_egress_policy()` when `FleetConfig.egress_policy` is set or a loaded task has a policy, and does not call it otherwise. The default returns, and preflight with the Substrate and mock drivers passes as before. | open   |       |
 | AD-32 | A call of `warm_pool`, `resize_pool`, `unwarm_pool`, `pool_size` or `acquire` with `egress_policy` raises an error that names the feature, before any request to the Kubernetes API.                                                                                                                                 | open   |       |
+
+## Timeouts (I)
+
+| ID    | Criterion                                                                                                                                                                                                                       | Status | Tests |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-33 | With the `bash -c` form, after a timeout no process of the command's process group is in the pod. This includes a child that the command started in the group.                                                                  | open   |       |
+| AD-34 | When the exec returns no status within `timeout_s` plus the grace period, the runtime ends the command through a second exec and returns `timed_out=True`. When the second exec fails, the call raises an infrastructure error. | open   |       |
+| AD-35 | A `stream_process` iterator that the caller closes before the process exits ends the process through a second exec.                                                                                                             | open   |       |
+| AD-36 | With a Windows command form, after a timeout the command and its child processes are not in the container.                                                                                                                      | open   |       |
+| AD-37 | With the Android command form, after a timeout the `adb` client is not in the pod and the command is not in the device's process list.                                                                                          | open   |       |
