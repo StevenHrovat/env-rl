@@ -269,7 +269,9 @@ A `SandboxType` is the pod template settings plus the command form.
 | Android            | emulator image, KVM device                  | `adb shell` prefix          | Readiness command: boot complete.                   |
 
 In the env-rl contract a string command means `bash -c`. The runtime maps it to the command form of
-the type. The R2E-Gym and SWE-bench adapters assume bash and stay Linux-only.
+the type. `RuntimeGuestHook.initialize()` runs `["bash", "-c", init_script]` as a list, which no
+command form maps. Thus `PodExecRuntime` must override `initialize()` and send `init_script` as a
+string command (`AD-23`). The R2E-Gym and SWE-bench adapters assume bash and stay Linux-only.
 
 Isolation is the isolation of the pod. A Windows container shares the kernel of its node, and a pod
 with a KVM device has more privilege than a gVisor pod. Each type's page states its isolation.

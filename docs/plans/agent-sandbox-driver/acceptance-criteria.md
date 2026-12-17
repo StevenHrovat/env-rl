@@ -55,11 +55,11 @@ not part of the id.
 
 ## Sandbox types (F)
 
-| ID    | Criterion                                                                                                                                                                  | Status | Tests |
-| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
-| AD-22 | Each preset (arm64, Kata, Firecracker, GPU, Windows containers, Android) renders the template settings its page documents, and each page states the isolation of the type. | open   |       |
-| AD-23 | A sandbox type with a command form other than `bash -c` runs a string command through that form, and `initialize` uses it too.                                             | open   |       |
-| AD-24 | A sandbox type with a readiness command makes `acquire` wait until the command exits 0, within `timeout_s`.                                                                | open   |       |
+| ID    | Criterion                                                                                                                                                                                                              | Status | Tests |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-22 | Each preset (arm64, Kata, Firecracker, GPU, Windows containers, Android) renders the template settings its page documents, and each page states the isolation of the type.                                             | open   |       |
+| AD-23 | A sandbox type with a command form other than `bash -c` runs a string command through that form. `PodExecRuntime` overrides `initialize`, and `init_script` runs through that form too, with no `bash` in the command. | open   |       |
+| AD-24 | A sandbox type with a readiness command makes `acquire` wait until the command exits 0, within `timeout_s`.                                                                                                            | open   |       |
 
 ## Templates and pools on first use (G)
 
