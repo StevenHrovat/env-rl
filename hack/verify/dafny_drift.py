@@ -248,7 +248,7 @@ def check(root: Path, manifest_path: Path, update: bool) -> list[str]:
         return [*problems, str(exc)]
 
     for rel, path in listed.items():
-        source = path.read_text() if path.suffix == ".py" else ""
+        source = path.read_text(encoding="utf-8-sig") if path.suffix == ".py" else ""
         for qualname, entry in files[rel].items():
             if problem := _entry_problem(entry):
                 problems.append(f"{rel}: {qualname} {problem}")

@@ -493,6 +493,10 @@ class Check(unittest.TestCase):
         self.assertEqual(after["LIMIT"], before["LIMIT"])
         self.assertEqual(self.run_main()[0], 0)
 
+    def test_a_byte_order_mark_does_not_change_a_python_file(self):
+        self.code.write_bytes(b"\xef\xbb\xbf" + SOURCE.encode())
+        self.assertEqual(self.run_main(), (0, "Checked 2 modelled symbols in modelled-code.json.\n", ""))
+
     def test_unchanged_code_passes_after_a_comment_edit(self):
         self.code.write_text(SOURCE.replace("# a comment", "# reworded"))
         self.assertEqual(self.run_main()[0], 0)
