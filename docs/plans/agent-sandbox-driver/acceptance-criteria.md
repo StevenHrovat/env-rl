@@ -1,10 +1,10 @@
 # agent-sandbox driver: acceptance criteria
 
-Status: `AD-1` to `AD-30` are open. The plan is in [README.md](./README.md).
+Status: `AD-1` to `AD-32` are open. The plan is in [README.md](./README.md).
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request).
 
-Ids run `AD-1` to `AD-30` in document order. The letter in a section title names the group and is
+Ids run `AD-1` to `AD-32` in document order. The letter in a section title names the group and is
 not part of the id.
 
 ## Scope (A)
@@ -49,9 +49,9 @@ not part of the id.
 
 ## Unsupported features (E)
 
-| ID    | Criterion                                                                                                                                          | Status | Tests |
-| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
-| AD-21 | A fleet configuration that needs suspend, fork or an egress policy fails at preflight with a message that names the feature. No object is created. | open   |       |
+| ID    | Criterion                                                                                                                                                                                                                                                                                 | Status | Tests |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-21 | A fleet configuration that needs an egress policy (`FleetConfig.egress_policy`, or a loaded task with a policy) fails at preflight with a message that names the feature. No object is created. This needs `AD-31`. No fleet strategy needs suspend or fork, and `AD-9` covers `recycle`. | open   |       |
 
 ## Sandbox types (F)
 
@@ -71,3 +71,10 @@ not part of the id.
 | AD-28 | With no `rootfs_image`, `template_id` names a `SandboxTemplate` that exists. The driver creates the pool only. A missing template raises an error that names it, and the driver creates nothing. `reap` does not delete that template.                                                     | open   |       |
 | AD-29 | `unwarm_pool` and `pool_size` for a key with no pool create nothing. `pool_size` returns 0.                                                                                                                                                                                                | open   |       |
 | AD-30 | A first-use step that must create an object, with no run ID in the call and none at construction, raises before any write.                                                                                                                                                                 | open   |       |
+
+## Preflight (H)
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                            | Status | Tests |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-31 | Core (PR 1a): the preflight of `SandboxFleet` and of `AsyncSandboxFleet` calls `BackendDriver.check_egress_policy()` when `FleetConfig.egress_policy` is set or a loaded task has a policy, and does not call it otherwise. The default returns, and preflight with the Substrate and mock drivers passes as before. | open   |       |
+| AD-32 | A call of `warm_pool`, `resize_pool`, `unwarm_pool`, `pool_size` or `acquire` with `egress_policy` raises an error that names the feature, before any request to the Kubernetes API.                                                                                                                                 | open   |       |

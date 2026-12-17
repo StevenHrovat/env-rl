@@ -12,7 +12,8 @@ these types through the pod template of its `SandboxTemplate`. A new fleet drive
 Sandbox objects and runs commands through the Kubernetes pod exec API.
 
 The change stays behind the client. `ate-env-api`, the guest, the protos and the Go client do not
-change.
+change. The `ate_env_rl` core gets one optional driver method (PR 1a, see [Preflight](#preflight)).
+That is the only core change.
 
 ## Non-goals
 
@@ -36,6 +37,12 @@ change.
   `(FleetConfig.image_templates[image], None)`. A task with `Task.template` gives
   `(Task.template, None)`. The fleet passes the pair to `warm_pool`, `resize_pool`, `unwarm_pool`,
   `pool_size` and `acquire`. `AsyncSandboxFleet` uses the same mapping.
+- `BackendDriver.preflight()` has no arguments. `SandboxFleet(driver=...)` stores the driver and
+  gives it no `FleetConfig`, and `build_runtime` receives the instance and the data plane name only.
+  The fleet passes `egress_policy` to the pool calls and to `acquire`, only for a pool or a task
+  with a policy.
+- The strategies are `none`, `naive`, `sliding` and `pipelined`. None of them calls suspend or fork.
+  The fleet reaches suspend only through `recycle`, which calls `release(recycle=True)`.
 - `warm_pool` and `acquire` receive the run ID. `resize_pool`, `unwarm_pool` and `pool_size` do not.
 - `SandboxHandle` calls only a `RuntimeGuestHook`
   ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
@@ -69,7 +76,7 @@ separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as
 |                                              | A. Import `agent-sandbox-rl`                                                                                                                    | B. Objects directly                                                               | C. Service                                                                             |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | New code                                     | Smallest: a driver and a runtime                                                                                                                | A driver, a runtime, and the object calls (about 1,000 lines in the package of A) | Largest: `apiservice` uses Substrate types directly and has no control-plane interface |
-| Changes outside the new package              | None                                                                                                                                            | None                                                                              | `ate-env-api` or a new server, manifests, the threat model                             |
+| Changes outside the new package              | One optional driver method in `ate_env_rl` (PR 1a)                                                                                              | One optional driver method in `ate_env_rl` (PR 1a)                                | `ate-env-api` or a new server, manifests, the threat model                             |
 | Dependencies                                 | `agent-sandbox-rl` (version `0.1.0.dev0`, an example with no release, installed from a git path), `k8s-agent-sandbox`, `kubernetes`, `pydantic` | `kubernetes`                                                                      | The Agent Sandbox Go API types or a dynamic client, in the server                      |
 | Exposure to upstream change                  | The Python API of an example, plus the `v1beta1` objects                                                                                        | The `v1beta1` objects only                                                        | The `v1beta1` objects only                                                             |
 | Who can use the new types                    | The Python fleet SDK                                                                                                                            | The Python fleet SDK                                                              | Each client and integration: Go, Python, E2B, Harbor, NeMo Gym, OpenHands, uni-agent   |
@@ -83,7 +90,8 @@ separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as
 
 Why B is the proposal:
 
-- The change stays in one new package. C changes the server before the first sandbox runs.
+- The change stays in one new package and one optional driver method. C changes the server before
+  the first sandbox runs.
 - B depends on one released library. A depends on an example that has no release and a long
   changelog, and it brings a second fleet layer under the env-rl fleet.
 - The runtime is the same work in A and B, because the env-rl command contract needs the exit code,
@@ -168,6 +176,28 @@ has the name of its template.
   is the case of `SandboxFleet.set_pool_replicas` on a new image, because `resize_pool` has no run
   ID.
 
+### Preflight
+
+The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
+[What exists](#what-exists)). Two checks cover the features that the driver does not support:
+
+- **In the driver, no core change.** Each call that carries `egress_policy` (`warm_pool`,
+  `resize_pool`, `unwarm_pool`, `pool_size`, `acquire`) raises an error that names the feature. The
+  check runs before the first-use step, thus the call creates no object. Objects of earlier calls
+  for pools without a policy can exist. A reap removes them.
+- **At preflight, one core change (PR 1a).** `BackendDriver` gets one optional method,
+  `check_egress_policy()`. The default returns, thus the Substrate and mock drivers do not change.
+  `SandboxFleet.preflight()` and `AsyncSandboxFleet.preflight()` call it when
+  `FleetConfig.egress_policy` is set or a loaded task has a policy. `AgentSandboxDriver` raises from
+  it, before any object exists. A task with a policy that `add_tasks` loads after preflight fails at
+  the driver check.
+
+No strategy check is necessary, because no value of `FleetConfig.strategy` needs suspend or fork.
+`release(recycle=True)` is refused (`AD-9`).
+
+PR 1a is the only change to `ate_env_rl` source in this plan. Without it the driver check still
+holds, and `AD-21` does not.
+
 ### Commands and files
 
 `PodExecRuntime` opens the exec stream itself and gives the env-rl contract:
@@ -201,26 +231,27 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 
 ## What does not carry over
 
-| Fleet SDK feature                                           | On this driver                                                                                      |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Suspend, fork, golden snapshots, wake on request            | Not supported. A strategy that parks by suspend fails at preflight.                                 |
-| Output that resumes after a client disconnect               | Not supported. An exec ends with its stream.                                                        |
-| Port proxy                                                  | Not supported.                                                                                      |
-| Egress policy by hostname                                   | Not supported. A task with a policy fails at preflight.                                             |
-| Server-side authorization, telemetry and time-to-live sweep | Not present. The caller holds Kubernetes credentials with rights on the objects and on `pods/exec`. |
+| Fleet SDK feature                                           | On this driver                                                                                                              |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Suspend, fork, golden snapshots, wake on request            | Not supported. No fleet strategy needs them. `recycle` is refused.                                                          |
+| Output that resumes after a client disconnect               | Not supported. An exec ends with its stream.                                                                                |
+| Port proxy                                                  | Not supported.                                                                                                              |
+| Egress policy by hostname                                   | Not supported. A fleet or a loaded task with a policy fails at preflight (PR 1a). A call with a policy fails in the driver. |
+| Server-side authorization, telemetry and time-to-live sweep | Not present. The caller holds Kubernetes credentials with rights on the objects and on `pods/exec`.                         |
 
 ## Pull requests
 
-| #   | Content                                                                                                                                                        |
-| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0   | This plan and the criteria.                                                                                                                                    |
-| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                       |
-| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry. |
-| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                           |
-| 4   | Time to live, labels, `verify_teardown`.                                                                                                                       |
-| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                |
-| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                       |
-| 7   | Windows containers: preset, command form, file transfer, example.                                                                                              |
+| #   | Content                                                                                                                                                                                                                             |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | This plan and the criteria.                                                                                                                                                                                                         |
+| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                            |
+| 1a  | Core, the only change to `ate_env_rl` source: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the call from the preflight of both fleets. Its own pull request, a prerequisite of `AD-21` only. |
+| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry.                                                                      |
+| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                |
+| 4   | Time to live, labels, `verify_teardown`.                                                                                                                                                                                            |
+| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                     |
+| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                            |
+| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                   |
 
 ## Risks
 
@@ -239,4 +270,6 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - Alternative A, B or C (see [Alternatives](#alternatives)). The plan proposes B.
 - Order of the types after arm64.
 - Windows as containers (this plan) or as a VM in a pod.
+- PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
+  carries it, and `AD-21` and `AD-31` drop.
 - `driver=` only (this plan), or also `FleetConfig(backend="agent-sandbox")` with a lazy import.
