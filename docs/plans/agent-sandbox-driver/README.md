@@ -5,10 +5,15 @@ Status: plan, 2026-12-16. Nothing here is on `main`. The criteria are in
 
 ## Goal
 
-A program written against the Python fleet SDK (`ate_env_rl.SandboxFleet`, `SandboxHandle`) runs on
-sandbox types that Substrate does not serve: Firecracker and Kata microVMs, GPU shapes, arm64,
-Android and Windows. [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) provides
-these types through the pod template of its `SandboxTemplate`. A new fleet driver creates the Agent
+The Python fleet SDK (`ate_env_rl.SandboxFleet`, `SandboxHandle`) gets
+[Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) as a second backend, next to
+Substrate. A program written against the fleet SDK then runs on Agent Sandbox with no change other
+than the driver.
+
+Through that backend the program gets the sandbox types that Agent Sandbox serves and that Substrate
+does not serve yet: Firecracker and Kata microVMs, GPU shapes, arm64, Android and Windows. Agent
+Sandbox provides these types through the pod template of its `SandboxTemplate`. The plan adds no
+sandbox type that neither Agent Sandbox nor Substrate serves. A new fleet driver creates the Agent
 Sandbox objects and runs commands through the Kubernetes pod exec API.
 
 The change stays behind the client. `ate-env-api`, the guest, the protos and the Go client do not
@@ -20,6 +25,9 @@ see [Backend label](#backend-label)). The plan has no other core change.
 
 - No change to `ate-env-api`, `ate-env-guest`, the protos or `clients/go`.
 - No change to Substrate or to Agent Sandbox.
+- No sandbox type that Agent Sandbox does not serve.
+- No fleet and no warm pool that two runs or two clients share (see
+  [What a client-side driver trades](#what-a-client-side-driver-trades)).
 - No coverage for the E2B, Harbor, NeMo Gym, OpenHands and uni-agent integrations. They use the gRPC
   client, not a fleet driver.
 - No memory suspend, fork, golden snapshot, wake on request, resumable output, port proxy or egress
@@ -96,6 +104,8 @@ separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as
 | Credentials                                  | Kubernetes credentials at the caller, with `pods/exec`                                                                                          | Same as A                                                                         | A token for the server; only the server has Kubernetes rights                          |
 | Commands and files                           | Pod exec; the exit code, split streams and the timeout need our own stream code                                                                 | Same as A                                                                         | The guest: resumable output, process handles, the port proxy                           |
 | Authorization, telemetry, time-to-live sweep | Client side only                                                                                                                                | Client side only                                                                  | Server side, as on Substrate                                                           |
+| Fleets and warm pools shared between clients | No. Each run owns its objects                                                                                                                   | No. Each run owns its objects                                                     | Possible: the server owns the pools                                                    |
+| Cleanup after a client that died             | A reap by run label from any machine, the claim's shutdown time, or an administrator                                                            | Same as A                                                                         | The server's time-to-live sweep                                                        |
 | Windows containers                           | A command form; no daemon                                                                                                                       | Same as A                                                                         | A Windows port of `ate-env-guest`                                                      |
 | Android, a VM in a pod                       | A command prefix and a readiness command                                                                                                        | Same as A                                                                         | Same as A, with the guest next to the VM                                               |
 | Pre-pull, breaker, more than one cluster     | Included                                                                                                                                        | Not in this plan                                                                  | Not in this plan                                                                       |
@@ -119,6 +129,27 @@ When to take a different one:
   the client to the server.
 
 ## Design
+
+### What a client-side driver trades
+
+The driver logic runs in the process of the caller. No server owns the objects. The plan accepts
+these consequences:
+
+- **Each fleet belongs to one run.** The templates, the pools and the claims of a run have the run
+  ID in their names and labels (see [Objects are per run](#objects-are-per-run)). A different run
+  does not use them. Only processes that set the same `FleetConfig.run_id` share them.
+- **No warm pool is shared.** Two runs with the same image fill two pools. A run does not start on
+  the warm replicas of an earlier run, and no team-wide pool exists. Each run pays its own pool fill
+  and gives the capacity back at its reap.
+- **No central control.** Admission, quota, authorization, telemetry and the time-to-live sweep are
+  not at a server. Each caller holds Kubernetes credentials with rights on the objects and on
+  `pods/exec`. The shared controls are those of the cluster: RBAC, `ResourceQuota` and namespaces.
+- **Cleanup needs a client or an administrator.** No server deletes the objects of a client that
+  died (see [Cleanup when the client dies](#cleanup-when-the-client-dies)).
+
+What the plan gets for this: no server change before the first sandbox runs, no daemon in the
+sandbox, and no port of the guest to Windows. Alternative C does not have these limits, at the cost
+that the table shows.
 
 ### One package
 
