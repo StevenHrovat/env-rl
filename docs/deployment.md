@@ -515,12 +515,14 @@ The result is the same with the golden snapshot enabled and disabled. With `root
   false when the guest boot ID differs from the first one that the `Env` object recorded (`AE-29` in
   [docs/plans/ate-env-api/acceptance-criteria.md](./plans/ate-env-api/acceptance-criteria.md)). An
   `Env` that probed the environment while it ran answers true while the environment is suspended,
-  and false from the first probe after the wake on. `lost_sandbox_error` then returns a
-  `SandboxLostError` with the reason `restarted`, and the Python fleet, which uses the same check,
-  deletes the sandbox on recycle instead of pooling it. Do not use these calls to decide if a
-  `rootfs` environment is usable after a suspend. A new `Env` object for the same ID records the
-  new guest boot ID. A guest image from before the guest boot ID sends none, and the check does not
-  see the boot. This comes from the client code and its unit tests, not from a cluster run.
+  and false on each probe while it runs after the wake. The `Env` does not keep the mismatch: after
+  the next suspend the probe returns no guest boot ID, and the answer is true again. While the
+  environment runs, `lost_sandbox_error` returns a `SandboxLostError` with the reason `restarted`,
+  and the Python fleet, which uses the same check, deletes the sandbox on recycle instead of pooling
+  it. Do not use these calls to decide if a `rootfs` environment is usable after a suspend. A new
+  `Env` object for the same ID records the new guest boot ID. A guest image from before the guest
+  boot ID sends none, and the check does not see the boot. This comes from the client code and its
+  unit tests, not from a cluster run.
 - `--mode local` suspends were not tested.
 
 A template that `ate-env-api` derives for a `--rootfs-image` gets both settings from its base when

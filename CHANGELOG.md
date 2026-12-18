@@ -16,9 +16,9 @@ user needs to know across them.
   it for a workload that cannot take a memory checkpoint. With `rootfs`, each
   such boot gives the guest a new guest boot ID, so `Env.is_alive` (Python) and
   `Env.IsAlive` (Go) on an `Env` that probed the environment before the suspend
-  answer false after the wake, `lost_sandbox_error` returns `SandboxLostError`
-  with the reason `restarted`, and the Python fleet deletes the sandbox on
-  recycle. The liveness check is unchanged: do not use it across a suspend of a
+  answer false while it runs after the wake, `lost_sandbox_error` returns
+  `SandboxLostError` with the reason `restarted`, and the Python fleet deletes
+  the sandbox on recycle. The liveness check is unchanged: do not use it across a suspend of a
   `rootfs` environment. Without the flags the template is unchanged (#216).
 - `clients/python`: `SandboxFleet.preflight_report()` and
   `AsyncSandboxFleet.preflight_report()` add opt-in worker pull-permission
