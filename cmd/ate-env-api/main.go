@@ -527,6 +527,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal starts the shutdown. stop then gives the signals
+	// their default action again, so a second signal during the drain ends
+	// the process at once (AE-43).
+	context.AfterFunc(ctx, stop)
 
 	// The store starts before the listener, thus no request sees a server
 	// whose store is not ready.
@@ -576,20 +580,26 @@ func main() {
 const shutdownDrainTimeout = 20 * time.Second
 
 // serveAndDrain serves srv on ln until the server fails or ctx is done. A
-// failure of the server is returned at once.
+// failure of the server is returned at once (AE-42).
 //
 // When ctx is done, srv.Shutdown closes the listener, sends GOAWAY on each
 // HTTP/2 connection and waits for the open requests, for at most drainTimeout
 // (AE-40). The gRPC server is mounted on srv with ServeHTTP, so srv owns its
 // connections and this shutdown is the shutdown of the gRPC server too.
 // GracefulStop and Stop on a gRPC server mounted that way end each open call
-// at once with a response that gRPC clients report as Unknown, so main calls
-// neither.
+// at once, so main calls neither. A call that sent no response headers gets
+// Unknown (#250). A stream that sent headers gets Internal ("server closed
+// the stream without sending trailers").
 //
 // A request that is still open after drainTimeout gets its connection closed
-// (AE-41), which a gRPC client reports as Unavailable. net/http does not
-// track a hijacked connection, such as a WebSocket through the port proxy:
-// it stays open during the wait and ends when the process exits.
+// (AE-41), which a gRPC client reports as Unavailable. The metrics server
+// shuts down next, inside the same deadline. net/http does not track a
+// hijacked connection, such as a WebSocket through the port proxy: it stays
+// open during the wait and ends when the process exits.
+//
+// In main, ctx also stops the informer and the sweep of the environment
+// store, as it did before. A request that drains reads a cache of the store
+// that gets no more updates.
 //
 // serveAndDrain returns after the shutdown is complete, so main does not
 // exit while requests drain. A shutdown is not an error.

@@ -283,6 +283,10 @@ both into a retryable `SandboxStartError` whose `reason` is the trailer's value.
 wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 [Reaching a service inside an environment](./port-proxy.md)).
 
+On `SIGTERM`, `ate-env-api` lets its open requests end for up to 20 s before it exits. The
+Deployment keeps the Kubernetes default `terminationGracePeriodSeconds` of 30 s. With a patch that
+sets it below about 25 s, Kubernetes can kill the pod before the drain is over.
+
 `ate-env-api` can export traces and serve Prometheus metrics; both are off by default:
 
 - `--enable-tracing` exports OpenTelemetry traces over OTLP/gRPC, configured by
@@ -824,8 +828,9 @@ kubelet updates the mounted directory, with no pod restart. A file that fails to
 keeps the last valid policy and logs the error once. While replicas wait for their kubelet sync, a
 removed binding can stay in effect on some of them, and streams that are already open stay open
 until they end. Run `kubectl -n ate-env rollout restart deploy/ate-env-api` to apply a removal on
-all replicas at once and end open streams. A pod that shuts down waits up to 20 s for its open
-streams and then closes them.
+all replicas at once and end open streams. A pod that shuts down waits up to 20 s for its open gRPC
+and HTTP streams and then closes them. A port-proxy WebSocket ends when the process exits, at most
+about 25 s after `SIGTERM`.
 
 Upgrading an existing deployment to a policy:
 

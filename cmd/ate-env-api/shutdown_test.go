@@ -17,9 +17,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"sync"
 	"syscall"
 	"testing"
@@ -192,58 +195,76 @@ func TestAE40ShutdownLetsACallInFlightFinish(t *testing.T) {
 	}
 }
 
-// TestAE40MainDrainsOnSIGTERM checks AE-40 through main in a child process:
-// a call that waits for the control plane when main gets SIGTERM gets its
-// own response, and main then exits with status 0.
-func TestAE40MainDrainsOnSIGTERM(t *testing.T) {
-	if runAsMain() {
-		return
-	}
-	// ListPlacementDomains lists the workers, and the control plane holds
-	// that listing until release is closed.
+// heldCall is main in a child process with one ListPlacementDomains call in
+// flight: the fake control plane holds the worker listing of that call until
+// release is called.
+type heldCall struct {
+	main    *mainProcess
+	conn    *grpc.ClientConn
+	calls   <-chan error
+	release func()
+}
+
+// startMainWithHeldCall starts main in a child process and returns once the
+// call waits for the control plane. The test ends the call's hold in any case.
+func startMainWithHeldCall(t *testing.T) *heldCall {
+	t.Helper()
 	control := fakecontrol.New()
 	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	releaseOnce := sync.OnceFunc(func() { close(release) })
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
 	control.OnListWorkers = func() {
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
-		<-release
+		<-held
 	}
 	controlAddr, stopControl, err := control.Serve()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(stopControl)
-	t.Cleanup(releaseOnce)
+	t.Cleanup(release)
 	p := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr)
 
 	conn, err := grpc.NewClient(p.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	calls := make(chan error, 1)
 	go func() {
 		_, err := ateenvv1alpha.NewEnvironmentServiceClient(conn).ListPlacementDomains(context.Background(), &ateenvv1alpha.ListPlacementDomainsRequest{})
 		calls <- err
 	}()
 	receive(t, entered, "the call to reach the control plane")
+	return &heldCall{main: p, conn: conn, calls: calls, release: release}
+}
+
+// TestAE40MainDrainsOnSIGTERM checks AE-40 and the exit status of AE-42
+// through main in a child process: a call that waits for the control plane
+// when main gets SIGTERM gets its own response, and main then exits with
+// status 0.
+func TestAE40MainDrainsOnSIGTERM(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	h := startMainWithHeldCall(t)
+	p := h.main
 
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	awaitGoAway(t, conn)
+	awaitGoAway(t, h.conn)
 	select {
-	case err := <-calls:
+	case err := <-h.calls:
 		t.Fatalf("the call ended before the control plane answered: %v; output:\n%s", err, p.logs())
 	default:
 	}
 
-	releaseOnce()
-	if err := receive(t, calls, "the call to end"); err != nil {
+	h.release()
+	if err := receive(t, h.calls, "the call to end"); err != nil {
 		t.Fatalf("the call in flight at SIGTERM = %v, want OK; output:\n%s", err, p.logs())
 	}
 	receive(t, p.exited, "main to exit")
@@ -253,51 +274,190 @@ func TestAE40MainDrainsOnSIGTERM(t *testing.T) {
 }
 
 // TestAE41ShutdownClosesCallsThatOutliveTheDrain checks AE-41 on
-// serveAndDrain: with a gRPC call and an HTTP response stream that do not
-// end, the shutdown waits for the drain timeout and then returns. The gRPC
-// client gets Unavailable, the HTTP stream breaks, and both handlers see
-// their context end.
+// serveAndDrain, over h2c and over TLS: with a gRPC call and an HTTP/1.1
+// response stream that do not end, the shutdown waits for the drain timeout
+// and then returns. The gRPC client gets Unavailable, the HTTP stream breaks,
+// and both handlers see their context end.
 func TestAE41ShutdownClosesCallsThatOutliveTheDrain(t *testing.T) {
 	const drainTimeout = 100 * time.Millisecond
-	streamCanceled := make(chan struct{})
-	stream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		if err := http.NewResponseController(w).Flush(); err != nil {
-			t.Errorf("flushing the stream's headers: %v", err)
-		}
-		<-r.Context().Done()
-		close(streamCanceled)
-	})
-	s := startDrainServer(t, nil, drainTimeout, map[string]http.Handler{"GET /stream": stream})
-	_, calls := s.getEnvironment(t, insecure.NewCredentials())
-	transport := &http.Transport{}
-	defer transport.CloseIdleConnections()
-	resp, err := (&http.Client{Transport: transport}).Get("http://" + s.addr + "/stream")
+	ca := testcerts.NewAuthority(t, "test CA")
+	certFile, keyFile := writePair(t, t.TempDir(), "serving", ca.Server(t, apiServerName))
+	serving, err := routertls.ServingConfig(certFile, keyFile, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	for _, tc := range []struct {
+		name    string
+		serving *tls.Config
+		creds   credentials.TransportCredentials
+		scheme  string
+		client  *tls.Config
+	}{
+		{"h2c", nil, insecure.NewCredentials(), "http", nil},
+		{"TLS", serving, credentials.NewTLS(clientTLS(ca)), "https", clientTLS(ca)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streamCanceled := make(chan struct{})
+			stream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Errorf("flushing the stream's headers: %v", err)
+				}
+				<-r.Context().Done()
+				close(streamCanceled)
+			})
+			s := startDrainServer(t, tc.serving, drainTimeout, map[string]http.Handler{"GET /stream": stream})
+			_, calls := s.getEnvironment(t, tc.creds)
+			transport := &http.Transport{TLSClientConfig: tc.client}
+			defer transport.CloseIdleConnections()
+			resp, err := (&http.Client{Transport: transport}).Get(tc.scheme + "://" + s.addr + "/stream")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.ProtoMajor != 1 {
+				t.Fatalf("the HTTP stream uses %s, want HTTP/1.1", resp.Proto)
+			}
+
+			start := time.Now()
+			s.signal()
+			if err := receive(t, s.done, "serveAndDrain to return"); err != nil {
+				t.Fatalf("serveAndDrain = %v, want nil after a shutdown", err)
+			}
+			if elapsed := time.Since(start); elapsed < drainTimeout {
+				t.Errorf("serveAndDrain returned after %s, want the %s drain first", elapsed, drainTimeout)
+			}
+
+			if r := receive(t, calls, "the gRPC call to end"); status.Code(r.err) != codes.Unavailable {
+				t.Errorf("the gRPC call open after the drain = %v, want Unavailable", r.err)
+			}
+			receive(t, s.envs.canceled, "the gRPC handler's context to end")
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.ReadAll(resp.Body)
+				read <- err
+			}()
+			if err := receive(t, read, "the HTTP stream to end"); err == nil {
+				t.Error("the HTTP stream open after the drain ended cleanly, want a closed connection")
+			}
+			receive(t, streamCanceled, "the HTTP handler's context to end")
+		})
+	}
+}
+
+// TestAE41MetricsServerStopsWithinTheDrain checks the metrics clause of
+// AE-41 on serveAndDrain with the server of serveMetrics: a scrape that does
+// not end gets the drain timeout and no more, and the metrics server has
+// stopped when serveAndDrain returns.
+func TestAE41MetricsServerStopsWithinTheDrain(t *testing.T) {
+	const drainTimeout = 100 * time.Millisecond
+	scraping := make(chan struct{})
+	metricsSrv, metricsErr, err := serveMetrics("127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(scraping)
+		<-r.Context().Done()
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close ends the scrape, which the shutdown leaves open.
+	t.Cleanup(func() { _ = metricsSrv.Close() })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(ln.Addr().String(), http.NotFoundHandler(), 0, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	ctx, signal := context.WithCancel(context.Background())
+	defer signal()
+	done := make(chan error, 1)
+	go func() { done <- serveAndDrain(ctx, srv, ln, metricsSrv, drainTimeout) }()
+	go func() {
+		if resp, err := http.Get("http://" + metricsSrv.Addr + "/metrics"); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	receive(t, scraping, "the scrape to reach its handler")
 
 	start := time.Now()
-	s.signal()
-	if err := receive(t, s.done, "serveAndDrain to return"); err != nil {
+	signal()
+	if err := receive(t, done, "serveAndDrain to return"); err != nil {
 		t.Fatalf("serveAndDrain = %v, want nil after a shutdown", err)
 	}
 	if elapsed := time.Since(start); elapsed < drainTimeout {
-		t.Errorf("serveAndDrain returned after %s, want the %s drain first", elapsed, drainTimeout)
+		t.Errorf("serveAndDrain returned after %s, want the %s drain for the open scrape first", elapsed, drainTimeout)
 	}
+	// serveMetrics closes the channel when the metrics server stops.
+	select {
+	case err, ok := <-metricsErr:
+		if ok {
+			t.Errorf("the metrics server stopped with %v, want a shutdown", err)
+		}
+	case <-time.After(shutdownTestWait):
+		t.Error("the metrics server still serves after serveAndDrain returned")
+	}
+}
 
-	if r := receive(t, calls, "the gRPC call to end"); status.Code(r.err) != codes.Unavailable {
-		t.Errorf("the gRPC call open after the drain = %v, want Unavailable", r.err)
+// TestAE42ServeFailureIsReturned checks AE-42 on serveAndDrain: when the
+// server fails and no signal came, serveAndDrain returns the failure at
+// once, with no drain.
+func TestAE42ServeFailureIsReturned(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	receive(t, s.envs.canceled, "the gRPC handler's context to end")
-	read := make(chan error, 1)
-	go func() {
-		_, err := io.ReadAll(resp.Body)
-		read <- err
-	}()
-	if err := receive(t, read, "the HTTP stream to end"); err == nil {
-		t.Error("the HTTP stream open after the drain ended cleanly, want a closed connection")
+	// Serve on a closed listener fails at once.
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
 	}
-	receive(t, streamCanceled, "the HTTP handler's context to end")
+	srv := newHTTPServer(ln.Addr().String(), http.NotFoundHandler(), 0, nil)
+	done := make(chan error, 1)
+	go func() { done <- serveAndDrain(context.Background(), srv, ln, nil, shutdownDrainTimeout) }()
+	if err := receive(t, done, "serveAndDrain to return"); err == nil || errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("serveAndDrain on a closed listener = %v, want the listener's error", err)
+	}
+}
+
+// TestAE43SecondSignalEndsTheDrain checks AE-43 through main in a child
+// process: while main drains a call that does not end, a second SIGTERM ends
+// the process at once, and the process dies by that signal.
+func TestAE43SecondSignalEndsTheDrain(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	h := startMainWithHeldCall(t)
+	p := h.main
+
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	awaitGoAway(t, h.conn)
+
+	// main restores the default action of the signals in a goroutine of its
+	// own, so a signal that comes before that is still caught. The test
+	// repeats the signal until the process is gone.
+	again := time.NewTicker(10 * time.Millisecond)
+	defer again.Stop()
+	giveUp := time.After(shutdownTestWait)
+	for exited := false; !exited; {
+		select {
+		case <-p.exited:
+			exited = true
+		case <-again.C:
+			if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Fatal(err)
+			}
+		case <-giveUp:
+			t.Fatalf("main still runs %s after more signals during the drain; output:\n%s", shutdownTestWait, p.logs())
+		}
+	}
+	var exit *exec.ExitError
+	if err := p.cmd.Wait(); !errors.As(err, &exit) {
+		t.Fatalf("main exited with %v, want the end by SIGTERM; output:\n%s", err, p.logs())
+	}
+	if ws, ok := exit.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+		t.Fatalf("main exited with %v, want the end by SIGTERM; output:\n%s", exit, p.logs())
+	}
+	if err := receive(t, h.calls, "the call to end"); status.Code(err) != codes.Unavailable {
+		t.Errorf("the call that the second signal cut = %v, want Unavailable", err)
+	}
 }

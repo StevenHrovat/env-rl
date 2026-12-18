@@ -1915,13 +1915,17 @@ user needs to know across them.
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections
   that are still open, and a gRPC call that is cut there ends with
-  `Unavailable`. Before, every gRPC call in flight failed at once with
+  `Unavailable`. A second signal during the wait ends the process at once.
+  Before, every gRPC call in flight failed at once, for example on each
+  rollout of the Deployment. A call that had no response headers yet got
   `Unknown` (`unexpected HTTP status code received from server: 200 (OK);
-  malformed header: missing HTTP content-type`), for example on each rollout
-  of the Deployment. The 20 s fit the 30 s that Kubernetes gives a pod by
-  default, and the manifest of `ate-env manifest` keeps that default. A pod
-  with a shorter `terminationGracePeriodSeconds` is killed before the drain
-  ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40, AE-41, #250).
+  malformed header: missing HTTP content-type`), and a stream that had them
+  got `Internal` (`server closed the stream without sending trailers`). The
+  20 s fit the 30 s that Kubernetes gives a pod by default, and the manifest
+  of `ate-env manifest` keeps that default. A pod with a
+  `terminationGracePeriodSeconds` below about 25 s can be killed before the
+  drain ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40 to AE-43,
+  #250).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)

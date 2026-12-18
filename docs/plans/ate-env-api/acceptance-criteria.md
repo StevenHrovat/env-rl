@@ -29,7 +29,7 @@ the Go client, Python client, and CLI, `AE-27` covering `guest/process`, `AE-28`
 covering the Go and Python clients, `AE-33` covering the Python client, and `AE-17`, `EM-2` and
 `WF-18` covering `ate-env manifest`) and names the tests that check it on every pull request in the
 Go job (`go test -race ./...`), with Python client checks in the Python job. `AE-30` and `WF-20` are
-manual cluster runs. `AE-40` and `AE-41` (requests in flight when the server shuts down, #250) are
+manual cluster runs. `AE-40` to `AE-43` (requests in flight when the server shuts down, #250) are
 met by #PRNUM.
 
 ## Derived image templates
@@ -431,17 +431,25 @@ server before each delete by deadline.
 server on it with `ServeHTTP`. `serveAndDrain` in
 [cmd/ate-env-api/main.go](../../../cmd/ate-env-api/main.go) serves it and shuts it down on `SIGTERM`
 or an interrupt. `http.Server.Shutdown` closes the listener, sends GOAWAY on each HTTP/2 connection
-and waits for the open requests. The wait is at most `shutdownDrainTimeout`, 20 s. The Deployment of
-`ate-env manifest` sets no `terminationGracePeriodSeconds`, so Kubernetes kills the pod 30 s after
-`SIGTERM`, and the 20 s leave time for the cleanup that follows the drain. The server has no flag
-for the wait. `main` calls neither `GracefulStop` nor `Stop` on the gRPC server: on a gRPC server
-mounted with `ServeHTTP`, each of them ends every open call at once with a response that gRPC
-clients report as `Unknown` (#250). A connection that a handler hijacked, such as a WebSocket
-through the port proxy, is not part of the wait and ends when the process exits.
+and waits for the open requests. The wait, the drain, is at most `shutdownDrainTimeout`, 20 s. The
+Deployment of `ate-env manifest` sets no `terminationGracePeriodSeconds`, so Kubernetes kills the
+pod 30 s after `SIGTERM`, and the 20 s leave time for the cleanup that follows the drain. The server
+has no flag for the wait. After the first signal the signals have their default action again, so a
+second one ends the process.
+
+`main` calls neither `GracefulStop` nor `Stop` on the gRPC server. On a gRPC server mounted with
+`ServeHTTP`, each of them ends every open call at once. A call that sent no response headers gets
+`Unknown` (#250). A stream that sent headers gets `Internal`
+(`server closed the stream without sending trailers`).
+
+A connection that a handler hijacked, such as a WebSocket through the port proxy, is not part of the
+wait and ends when the process exits.
 
 ### Criteria
 
-| ID    | Criterion                                                                                                                                                                                                                                                                                   | Status        | Tests                                                                                         |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------- |
-| AE-40 | A gRPC call that is in its handler when `ate-env-api` gets `SIGTERM` gets its own response, over h2c and over TLS. The server exits with status 0 after the call ends.                                                                                                                      | met by #PRNUM | `TestAE40ShutdownLetsACallInFlightFinish`, `TestAE40MainDrainsOnSIGTERM` in `cmd/ate-env-api` |
-| AE-41 | A request that is still open at the end of the drain (20 s, `shutdownDrainTimeout`) does not hold the shutdown: `serveAndDrain` closes its connection and returns. An open gRPC call ends with `Unavailable`, an open HTTP response stream breaks, and both handlers see their context end. | met by #PRNUM | `TestAE41ShutdownClosesCallsThatOutliveTheDrain` in `cmd/ate-env-api`, with a drain of 100 ms |
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                      | Status        | Tests                                                                                                                                     |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| AE-40 | A gRPC call that is in its handler when `ate-env-api` gets `SIGTERM`, and that ends within the drain, gets its own response, over h2c and over TLS.                                                                                                                                                                                                                                                                            | met by #PRNUM | `TestAE40ShutdownLetsACallInFlightFinish`, `TestAE40MainDrainsOnSIGTERM` in `cmd/ate-env-api`                                             |
+| AE-41 | A request that is still open at the end of the drain (`shutdownDrainTimeout`) does not hold the shutdown: `serveAndDrain` closes its connection and returns. An open gRPC call ends with `Unavailable`, an open HTTP/1.1 response stream breaks, and both handlers see their context end, over h2c and over TLS. The metrics server stops inside the same deadline, and a scrape that does not end does not hold the shutdown. | met by #PRNUM | `TestAE41ShutdownClosesCallsThatOutliveTheDrain`, `TestAE41MetricsServerStopsWithinTheDrain` in `cmd/ate-env-api`, with a drain of 100 ms |
+| AE-42 | After a shutdown that a signal starts, `ate-env-api` exits with status 0. A failure of the listener is not a shutdown: `serveAndDrain` returns the error at once, with no drain.                                                                                                                                                                                                                                               | met by #PRNUM | `TestAE40MainDrainsOnSIGTERM`, `TestAE42ServeFailureIsReturned` in `cmd/ate-env-api`                                                      |
+| AE-43 | A second `SIGTERM` during the drain ends the process at once, by the default action of the signal.                                                                                                                                                                                                                                                                                                                             | met by #PRNUM | `TestAE43SecondSignalEndsTheDrain` in `cmd/ate-env-api`                                                                                   |
