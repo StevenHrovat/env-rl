@@ -52,11 +52,12 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
 - `apiservice.(*Server).guestSession` owns guest gRPC dialing (`-router-pool-size`) and wake
   verification (`ensureAwake`, or `boundedAwakeCache` under `-reactive-wake`); new proxy handlers
   call it and must not dial `atenet` directly; because `ensureAwake` handles actor restoration from
-  storage (not enforced). The wait of `SetEnvironmentEgressPolicy` calls `routerConn`, the dial of
-  `guestSession` without the wake, because its probes must not resume an environment (enforced by
-  the `EG-40` and `EG-41` tests). `internal/ate.Client.DialGuest` dials `atenet` for `internal/mcp`
-  without `ensureAwake` (known gap; not enforced). `internal/portproxy` owns raw `CONNECT` dialing,
-  managing its own tunnel wake loop and holding `X-Env-Wake-Wait` requests via
+  storage (not enforced). The wait of `SetEnvironmentEgressPolicy` and `ProbeEnvironment` call
+  `routerConn`, the dial of `guestSession` without the wake, because their probes must not resume a
+  suspended environment (enforced by the `EG-40`/`EG-41` tests and
+  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`). `internal/ate.Client.DialGuest` dials `atenet`
+  for `internal/mcp` without `ensureAwake` (known gap; not enforced). `internal/portproxy` owns raw
+  `CONNECT` dialing, managing its own tunnel wake loop and holding `X-Env-Wake-Wait` requests via
   `apiservice.(*Server).Wake` (not enforced).
 - `proto/ateenv/v1alpha` owns the contract between `ate-env-api` and `ate-env-guest`; `internal/`
   and `clients/` call generated stubs and must not import `guest/` in production (`guest/` and
@@ -76,10 +77,10 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   `ate.Client.DialGuest` (outside `apiservice`) and `internal/portproxy` tunnels allowed atespaces;
   callers must not bypass them; because clients need translation and origin checks (not enforced).
 - `internal/hostcheck` owns Host header validation, and `internal/apiservice.Authenticator` owns
-  caller authentication and the principal (`BearerAuth` checks the static token, `OIDCAuth` ID
-  tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor` and
-  `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind local
-  daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
+  caller authentication and the principal (`BearerAuth` checks the static token, `NamedTokens` the
+  named tokens, `OIDCAuth` ID tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor`
+  and `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind
+  local daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
   `-authz-policy-file` check; each gRPC method served by `(*Server).Register` needs an entry in
   `authzRules` (enforced by `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace
   resolver (not enforced), and `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the
@@ -115,7 +116,7 @@ dirs by `hack/verify/layers.py`, per [docs/dev/code-layout.md](./docs/dev/code-l
 Run before opening a pull request:
 
 ```bash
-make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers vet test
+make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers verify-dafny-drift vet test
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
 python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py

@@ -63,12 +63,13 @@ from inside the environment).
   `ActorTemplate` derivation (`imagetemplate.go`), wake retries (`wakeretry.go`), router pooling
   (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
   (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
-  `CheckEnvironmentEgress` (`egresscheck.go`), and the wait of `SetEnvironmentEgressPolicy`
-  (`egresswait.go`, `-egress-policy-cache-ttl`).
+  `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
+  (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
 - **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
-  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait calls
-  `s.routerConn`, the dial of `guestSession` without the wake, so that its probes do not resume an
-  environment.
+  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait and
+  `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so that their
+  probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
+  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
@@ -338,7 +339,7 @@ Key non-obvious points:
 
 ## Relationship to Substrate
 
-`sandboxenv-rl` builds on `go.ate.dev/substrate` (`v1.0.0`, `ate.dev/v1` CRDs and
+`sandboxenv-rl` builds on `go.ate.dev/substrate` (`v1.1.0`, `ate.dev/v1` CRDs and
 `substrate.ateapi.v1.Control`):
 
 - **Delegated to Substrate**: Sandbox isolation (gVisor `runsc`), worker pod scheduling, durable
@@ -359,8 +360,9 @@ Key non-obvious points:
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
    DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
    gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
-   checked token of `-auth-token-file` (and port capabilities), `mtls:<SPIFFE ID>` for a client
-   certificate of `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
+   checked token of `-auth-token-file` (and port capabilities), `token:<name>` for a token of
+   `-auth-tokens-file` (`apiservice.NamedTokens`), `mtls:<SPIFFE ID>` for a client certificate of
+   `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
    `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` without an authenticator
    (`GET /healthz` is exempt from auth). With `-authz-policy-file`, `apiservice.Authorizer` checks
    principal-to-atespace bindings across gRPC, MCP and the port proxy before any control-plane call,
@@ -382,10 +384,11 @@ risks.
   inside the guest ensures identical behavior whether invoked via gRPC, CLI, MCP, or Python SDK.
 - **Router dial paths and wake gaps (Position A)**: Three paths dial `atenet`: (1)
   `apiservice.(*Server).guestSession` (`-router-pool-size`, `ensureAwake`/`boundedAwakeCache`, gRPC
-  RPCs; its `routerConn` without the wake serves the probes of the egress wait), (2)
-  `internal/ate.Client.DialGuest` (actor-pooled for `internal/mcp` without `ensureAwake`,
-  duplicating `guestSession` interceptors, a known gap), and (3) `internal/portproxy` (`CONNECT`
-  wake loop and `X-Env-Wake-Wait` holds).
+  RPCs; its `routerConn` without the wake serves the probes of the egress wait and
+  `ProbeEnvironment`, enforced by `EG-40`/`EG-41` tests and
+  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`), (2) `internal/ate.Client.DialGuest`
+  (actor-pooled for `internal/mcp` without `ensureAwake`, duplicating `guestSession` interceptors, a
+  known gap), and (3) `internal/portproxy` (`CONNECT` wake loop and `X-Env-Wake-Wait` holds).
 - **Interceptors append `ate-target-actor` without forwarding caller metadata**: Forwarding incoming
   headers caused duplicate `ate-target-actor: <atespace>/<id>` headers, which `atenet-router`
   rejects with "invalid actor reference".
