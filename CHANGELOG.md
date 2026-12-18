@@ -1911,6 +1911,20 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
+  float such as `10**400`, now raises `ValueError` before any RPC. This covers
+  `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
+  `probe` and `server_info`, `lost_sandbox_error`, and the `Env`,
+  `SandboxHandle`, `SubstrateEnvClientRuntime` and Harbor calls that pass their
+  `timeout` to them. Before, grpc did not send a call with an infinite
+  `timeout`. It failed the call with `DEADLINE_EXCEEDED`, so
+  `lost_sandbox_error` returned `None` with no probe. `10**400` raised
+  `OverflowError`. The `ValueError` message now starts with
+  `ate_env_rl: timeout must be a finite number of seconds, zero or more`. A
+  caller that forwards an infinite budget to these calls, such as Harbor with
+  `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.
+  Before, it got the error of the failed call
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
