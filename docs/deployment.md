@@ -275,7 +275,7 @@ environment instead of scoring it:
 | Failure | Status | `ate-env-start-failure` | When |
 |---|---|---|---|
 | The environment is `CRASHED` (during wake, fast-path check, or `CheckEnvironmentEgress` with hostnames) | `FailedPrecondition`, with the crash reason or router error | `crashed` | always |
-| No worker has room to run the environment | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
+| No worker has room to run the environment, or the environment is larger than every eligible worker | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
 
 `--wake-no-capacity-grace` defaults to 0: a full fleet keeps waiting for the whole `--wake-budget`,
 since capacity can come back as nodes scale up or other environments stop. The Python SDK turns
