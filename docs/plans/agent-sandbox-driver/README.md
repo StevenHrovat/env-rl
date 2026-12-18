@@ -161,8 +161,8 @@ Three parts:
 | `ensure_template`          | The first-use step for the image of the `EnvironmentSpec`. It returns the template name.                                                                                          |
 | `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                     |
 | `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label and in its name hash. A reap deletes the run's claims, pools and templates, and no object of a different run.            |
-| time to live               | The claim's `lifecycle.shutdownTime`, renewed by the driver.                                                                                                                      |
-| labels                     | Claim labels and the claim's pod metadata.                                                                                                                                        |
+| time to live               | The claim's `lifecycle.shutdownTime` with the shutdown policy `Delete`, renewed by the driver (see [Labels and time to live](#labels-and-time-to-live)).                          |
+| labels                     | The run label on each object. The owner label and the custom labels on each claim. Pod labels are optional.                                                                       |
 
 ### Templates and pools on first use
 
@@ -216,6 +216,74 @@ an object, and the reap of one run cannot delete the objects of a different run.
 Pools are not shared between runs. A run does not get the warm replicas of an earlier run, and each
 run pays its own pool fill. The alternative is a pool that outlives a run, with a reap that deletes
 claims only (see [Open decisions](#open-decisions)).
+
+### Labels and time to live
+
+`AgentSandboxDriver` implements the four optional hooks of `BackendDriver`: `check_labels`,
+`configure_labels`, `check_time_to_live` and `configure_time_to_live`. The fleet calls them from
+`_ensure_server_features()`, before the first warm call and the first acquire.
+
+**The run label does not depend on `label_environments`.** Each object that the driver creates has
+the label `ate-env.dev/run-id` (the key of `FLEET_RUN_ID_LABEL`) with the run ID of the driver. The
+run ID comes from the `run_id` argument of `warm_pool` and `acquire`, which the fleet always sends.
+With `label_environments=False`, the default, the fleet calls no label hook. The objects then have
+the run label and no other label of the fleet, and `reap`, `verify_teardown` and `AD-10` work as
+with labels on.
+
+**With `label_environments=True`:**
+
+- `check_labels()` returns. It makes no write.
+- `configure_labels(run_id, owner, labels)` stores the owner and the custom labels. Each claim that
+  the driver creates afterward has `ate-env.dev/owner` and the custom labels in its
+  `metadata.labels`, next to the run label. Templates and pools have the run label only.
+- `configure_labels` raises before any write for a `run_id` that is not the run ID of the driver,
+  and for a key or a value that is not a valid Kubernetes label. A Kubernetes label value has at
+  most 63 characters. The limit of the fleet is 256 bytes, which is the limit of `ate-env-api`.
+
+**Labels on the pod.** The labels of a claim identify the environment for `reap`, for
+`verify_teardown` and for an administrator. Labels on the pod are an option:
+`AgentSandboxDriver(label_pods=True)`, off by default. With it the driver also sends the labels in
+the claim's `spec.additionalPodMetadata`. The driver does not patch a pod, thus it needs no `patch`
+right on `pods`.
+
+What Agent Sandbox does with that field was read at `dced311e` of its `main`, an earlier commit than
+the `ebff9e3b` of this plan. It was not run:
+
+- The claim controller merges `additionalPodMetadata` into the pod template metadata of the
+  `Sandbox` that the claim adopts from the warm pool. The `Sandbox` controller then applies the
+  labels to the pod that already runs. Labels in the claim's `metadata.labels` do not go to the pod.
+- The claim controller accepts a pod label only when its key has a domain prefix from an allowlist.
+  The list is the key `allowed-label-domains` of the ConfigMap `agent-sandbox-config`, and the
+  default is `sandbox.users.io`. A claim with a different key fails.
+
+Thus `label_pods=True` needs `ate-env.dev` in that allowlist, and each custom label needs a key in
+an allowed domain. With a key that the controller refuses, `acquire` raises a start error with the
+message of the controller, and deletes the claim. With `label_pods=True`, `acquire` returns after
+the pod has the labels.
+
+**Time to live.**
+
+- `check_time_to_live()` returns. It makes no write.
+- `configure_time_to_live(time_to_live_s)` stores the value. Each claim that the driver creates
+  afterward has `lifecycle.shutdownTime` at that time from now, and `lifecycle.shutdownPolicy`
+  `Delete`. A thread of the driver moves `shutdownTime` forward while the fleet holds the instance.
+- The upstream default policy is `Retain`, which keeps an expired claim. The driver sets `Delete`,
+  thus an expired claim goes away with its sandbox and its pod.
+- Only a claim has a time to live. A `SandboxWarmPool` and a `SandboxTemplate` have no expiry field
+  at `dced311e`. They stay until a reap (see
+  [Cleanup when the client dies](#cleanup-when-the-client-dies)).
+- Without `time_to_live_s` the fleet calls no time-to-live hook, and a claim has no shutdown time.
+
+To verify in the Kind job with the pinned release (PR 4), before these are facts:
+
+- After `acquire` from a warm pool with `label_pods=True`, the pod that ran before the claim has the
+  labels.
+- A claim with a label key outside the allowlist fails with a message that `acquire` can report.
+- A claim past its `shutdownTime` with the policy `Delete` is deleted with its sandbox and its pod,
+  with no call from the client.
+
+When the pinned release does not apply the labels to a running pod, the option changes to a pod
+patch by the driver after `acquire` (see [Open decisions](#open-decisions)).
 
 ### Preflight
 
@@ -399,6 +467,9 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   ID, `reap(run_id)` deletes the claims only, and a different call or an administrator deletes the
   pools and the templates. Shared pools keep warm replicas across runs. They also need a rule for
   two runs that resize one pool.
+- Pod labels through the claim's `additionalPodMetadata`, opt-in (this plan), or a pod patch by the
+  driver after `acquire`. The patch needs no allowlist entry in the controller and takes each label
+  key. It needs the `patch` right on `pods` for the caller.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21` and `AD-31` drop.
 - PR 1b (this plan), or no label change. Without PR 1b the run report and the fleet's metrics name
