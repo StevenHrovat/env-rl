@@ -9,11 +9,11 @@ consecutive. The letter in a section title names the group and is not part of th
 
 ## Scope (A)
 
-| ID   | Criterion                                                                                                                                                                            | Status | Tests |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ----- |
-| AD-1 | `ate_env_rl` imports nothing from `ate_env_agent_sandbox`, and `hack/verify/layers.py` passes with the new distribution listed under `integrations/`.                                | open   |       |
-| AD-2 | `ate_env_agent_sandbox` depends on `ate-env-rl` and `kubernetes` only. It imports no gRPC stub of `ate-env-api` and no other Agent Sandbox client library.                           | open   |       |
-| AD-3 | A contract suite runs the same tests against the mock driver and against `AgentSandboxDriver` on a fake Kubernetes API. Each criterion of groups C and D names a test of that suite. | open   |       |
+| ID   | Criterion                                                                                                                                                                                                                                                                                          | Status | Tests |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-1 | `ate_env_rl` imports nothing from `ate_env_agent_sandbox`, at module level or in a function, and `hack/verify/layers.py` passes with the new distribution listed under `integrations/`. The caller passes the driver with `SandboxFleet(driver=...)`, and `FleetConfig.backend` gets no new value. | open   |       |
+| AD-2 | `ate_env_agent_sandbox` depends on `ate-env-rl` and `kubernetes` only. It imports no gRPC stub of `ate-env-api` and no other Agent Sandbox client library.                                                                                                                                         | open   |       |
+| AD-3 | A contract suite runs the same tests against the mock driver and against `AgentSandboxDriver` on a fake Kubernetes API. Each criterion of groups C and D names a test of that suite.                                                                                                               | open   |       |
 
 ## Objects (B)
 
@@ -80,6 +80,12 @@ consecutive. The letter in a section title names the group and is not part of th
 | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
 | AD-31 | Core (PR 1a): the preflight of `SandboxFleet` and of `AsyncSandboxFleet` calls `BackendDriver.check_egress_policy()` when `FleetConfig.egress_policy` is set or a loaded task has a policy, and does not call it otherwise. The default returns, and preflight with the Substrate and mock drivers passes as before. | open   |       |
 | AD-32 | A call of `warm_pool`, `resize_pool`, `unwarm_pool`, `pool_size` or `acquire` with `egress_policy` raises an error that names the feature, before any request to the Kubernetes API.                                                                                                                                 | open   |       |
+
+## Backend label (K)
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                             | Status | Tests |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- |
+| AD-41 | Core (PR 1b): a fleet with `driver=` and a driver whose `backend_name` is not in `ALLOWED_BACKENDS` uses that name as the backend label of its phases and metrics and as the key of `RunReport.environment`, with no `endpoint` entry of Substrate. With `AgentSandboxDriver` the label is `agent-sandbox`. `FleetConfig.backend` accepts the same values as before, and the reports of the Substrate and mock drivers do not change. | open   |       |
 
 ## Timeouts (I)
 

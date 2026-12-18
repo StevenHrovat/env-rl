@@ -12,8 +12,9 @@ these types through the pod template of its `SandboxTemplate`. A new fleet drive
 Sandbox objects and runs commands through the Kubernetes pod exec API.
 
 The change stays behind the client. `ate-env-api`, the guest, the protos and the Go client do not
-change. The `ate_env_rl` core gets one optional driver method (PR 1a, see [Preflight](#preflight)).
-That is the only core change.
+change. The `ate_env_rl` core gets two small changes, each in its own pull request: one optional
+driver method (PR 1a, see [Preflight](#preflight)) and the report label of a custom driver (PR 1b,
+see [Backend label](#backend-label)). The plan has no other core change.
 
 ## Non-goals
 
@@ -51,6 +52,13 @@ That is the only core change.
 - `ate_env_rl` imports only the standard library, `grpcio` and `protobuf` at module level
   (`hack/verify/layers.py`). A package with other dependencies is its own distribution under
   `integrations/`.
+- The rule `integration-isolation` of `hack/verify/layers.py` rejects each import of an
+  `integrations/` package from `clients/`. An import in a function is rejected too.
+- `SandboxFleet` uses `driver.backend_name` as its backend label only when the name is in
+  `ALLOWED_BACKENDS` (`substrate`, `mock`). For each other name the label is `FleetConfig.backend`,
+  which is `substrate` by default. The fleet's phases, its metrics and `RunReport.environment` use
+  that label, and `describe_environment` adds the Substrate `endpoint` for the label `substrate`.
+  The driver's own claim and warm-replica events use `driver.backend_name` directly.
 - Agent Sandbox serves `v1beta1` only: `Sandbox` (`agents.x-k8s.io`), and `SandboxTemplate`,
   `SandboxWarmPool` and `SandboxClaim` (`extensions.agents.x-k8s.io`). The template's pod spec
   passes to the pod without overrides: runtime class, node selector, tolerations, resource limits,
@@ -76,7 +84,7 @@ separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as
 |                                              | A. Import `agent-sandbox-rl`                                                                                                                    | B. Objects directly                                                               | C. Service                                                                             |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | New code                                     | Smallest: a driver and a runtime                                                                                                                | A driver, a runtime, and the object calls (about 1,000 lines in the package of A) | Largest: `apiservice` uses Substrate types directly and has no control-plane interface |
-| Changes outside the new package              | One optional driver method in `ate_env_rl` (PR 1a)                                                                                              | One optional driver method in `ate_env_rl` (PR 1a)                                | `ate-env-api` or a new server, manifests, the threat model                             |
+| Changes outside the new package              | Two small changes in `ate_env_rl` (PR 1a, PR 1b)                                                                                                | Two small changes in `ate_env_rl` (PR 1a, PR 1b)                                  | `ate-env-api` or a new server, manifests, the threat model                             |
 | Dependencies                                 | `agent-sandbox-rl` (version `0.1.0.dev0`, an example with no release, installed from a git path), `k8s-agent-sandbox`, `kubernetes`, `pydantic` | `kubernetes`                                                                      | The Agent Sandbox Go API types or a dynamic client, in the server                      |
 | Exposure to upstream change                  | The Python API of an example, plus the `v1beta1` objects                                                                                        | The `v1beta1` objects only                                                        | The `v1beta1` objects only                                                             |
 | Who can use the new types                    | The Python fleet SDK                                                                                                                            | The Python fleet SDK                                                              | Each client and integration: Go, Python, E2B, Harbor, NeMo Gym, OpenHands, uni-agent   |
@@ -90,8 +98,8 @@ separate server for Agent Sandbox only. `ate-env-guest` runs in each sandbox, as
 
 Why B is the proposal:
 
-- The change stays in one new package and one optional driver method. C changes the server before
-  the first sandbox runs.
+- The change stays in one new package and two small core changes. C changes the server before the
+  first sandbox runs.
 - B depends on one released library. A depends on an example that has no release and a long
   changelog, and it brings a second fleet layer under the env-rl fleet.
 - The runtime is the same work in A and B, because the env-rl command contract needs the exit code,
@@ -122,6 +130,12 @@ driver = AgentSandboxDriver(
 )
 fleet = SandboxFleet(FleetConfig(...), driver=driver)
 ```
+
+The caller constructs the driver and gives it to the fleet with `SandboxFleet(..., driver=driver)`.
+This is the only way to select the driver. `FleetConfig.backend` does not get a new value, because
+the core cannot import the package (see [What exists](#what-exists)). A name in
+`FleetConfig.backend` needs a driver registry in the core, for example entry points. That registry
+is not in this plan.
 
 Three parts:
 
@@ -217,8 +231,21 @@ The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
 No strategy check is necessary, because no value of `FleetConfig.strategy` needs suspend or fork.
 `release(recycle=True)` is refused (`AD-9`).
 
-PR 1a is the only change to `ate_env_rl` source in this plan. Without it the driver check still
-holds, and `AD-21` does not.
+Without PR 1a the driver check still holds, and `AD-21` does not.
+
+### Backend label
+
+On `main`, a fleet with this driver reports the backend `substrate` (see
+[What exists](#what-exists)). The run report then has a `substrate` block with the `ate-env-api`
+endpoint of the `FleetConfig`, and the fleet's metrics count the run as Substrate. The driver's own
+events have the label `agent-sandbox`, thus one run has two backend labels.
+
+PR 1b changes the label rule in `fleet.py`. A driver that the caller passes with `driver=` keeps its
+`backend_name` as the backend label. `AgentSandboxDriver.backend_name` is `agent-sandbox`.
+`FleetConfig.backend` keeps its two values and its validation. The reports of the Substrate and mock
+drivers do not change (`AD-41`).
+
+PR 1a and PR 1b are the only changes to `ate_env_rl` source in this plan.
 
 ### Commands and files
 
@@ -310,17 +337,18 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 
 ## Pull requests
 
-| #   | Content                                                                                                                                                                                                                             |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0   | This plan and the criteria.                                                                                                                                                                                                         |
-| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                            |
-| 1a  | Core, the only change to `ate_env_rl` source: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the call from the preflight of both fleets. Its own pull request, a prerequisite of `AD-21` only. |
-| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry.                                                                      |
-| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                |
-| 4   | Time to live, labels, `verify_teardown`.                                                                                                                                                                                            |
-| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                     |
-| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                            |
-| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                   |
+| #   | Content                                                                                                                                                                                                                                                   |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | This plan and the criteria.                                                                                                                                                                                                                               |
+| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                                                  |
+| 1a  | Core: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the calls from both fleets (see [Preflight](#preflight)). Its own pull request, a prerequisite of `AD-21` only.                                                 |
+| 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source. |
+| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry.                                                                                            |
+| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                      |
+| 4   | Time to live, labels, `verify_teardown`.                                                                                                                                                                                                                  |
+| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                           |
+| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                  |
+| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                         |
 
 ## Risks
 
@@ -352,4 +380,5 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   two runs that resize one pool.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21` and `AD-31` drop.
-- `driver=` only (this plan), or also `FleetConfig(backend="agent-sandbox")` with a lazy import.
+- PR 1b (this plan), or no label change. Without PR 1b the run report and the fleet's metrics name
+  the backend `substrate`, and `AD-41` drops.
