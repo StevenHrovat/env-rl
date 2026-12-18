@@ -1,6 +1,6 @@
 # agent-sandbox driver: acceptance criteria
 
-Status: describes `main` at `3fef899f`. `AD-1` to `AD-49` are open. The plan is in
+Status: describes `main` at `3fef899f`. `AD-1` to `AD-52` are open. The plan is in
 [README.md](./README.md). The tests of the open rows do not exist yet; each pull request of the plan
 adds the tests of its rows and marks them met. A test without a place is in the contract suite of
 `AD-3`. A "Kind job" test runs in the job of PR 3.
