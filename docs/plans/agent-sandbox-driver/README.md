@@ -141,7 +141,7 @@ Three parts:
 | `acquire`                  | The first-use step, then one `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID. |
 | `ensure_template`          | The first-use step for the image of the `EnvironmentSpec`. It returns the template name.                                                                                          |
 | `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                     |
-| `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label. A reap deletes the run's claims, pools and templates.                                                                   |
+| `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label and in its name hash. A reap deletes the run's claims, pools and templates, and no object of a different run.            |
 | time to live               | The claim's `lifecycle.shutdownTime`, renewed by the driver.                                                                                                                      |
 | labels                     | Claim labels and the claim's pod metadata.                                                                                                                                        |
 
@@ -151,10 +151,10 @@ The fleet never calls `ensure_template` (see [What exists](#what-exists)). Thus 
 depend on it. `warm_pool`, `resize_pool` with more than zero replicas, and `acquire` run one
 first-use step before their own work. `ensure_template` runs the same step and nothing else.
 
-The key of the step is `(template_id, rootfs_image, sandbox type)`:
+The key of the step is `(run ID, template_id, rootfs_image, sandbox type)`:
 
 - **With `rootfs_image`.** The driver renders one `SandboxTemplate` for the image from the sandbox
-  type. The template name comes from a hash of the three values. `template_id` is the base name of
+  type. The template name comes from a hash of the four values. `template_id` is the base name of
   the fleet (`FleetConfig.template` or `default-template`). It is an input of the hash only, and no
   object with that name is necessary.
 - **Without `rootfs_image`.** `template_id` is the name of a `SandboxTemplate` that exists in the
@@ -163,18 +163,40 @@ The key of the step is `(template_id, rootfs_image, sandbox type)`:
   missing template raises an error that names it.
 
 In both cases the driver creates one `SandboxWarmPool` with zero replicas for the template. The pool
-has the name of its template.
+name comes from a hash of the run ID and the template name.
 
-- The step is idempotent. `AlreadyExists` from the API server is success. The step never changes the
-  `replicas` of a pool that exists.
+- The step is idempotent. On `AlreadyExists` from the API server the driver reads the object. An
+  object with the run label of this run is success. An object with a different run label or with
+  none raises an error, and the driver does not change it. The step never changes the `replicas` of
+  a pool that exists.
 - The driver records each key that it has ensured. Later calls with the key make no API request for
   the step. Concurrent first calls for one key create each object one time.
 - `ensure_template(env)` uses `env.image` as `rootfs_image` and `default-template` as `template_id`.
   A later call with the returned name and no `rootfs_image` uses the same template and pool.
-- `AgentSandboxDriver(run_id=...)` is optional. A step that must create an object uses the run ID of
-  the call, or the run ID of the constructor. With neither, the step raises before it writes. This
-  is the case of `SandboxFleet.set_pool_replicas` on a new image, because `resize_pool` has no run
-  ID.
+
+### Objects are per run
+
+The names of the derived templates and of the pools include the run ID. Thus two runs do not share
+an object, and the reap of one run cannot delete the objects of a different run.
+
+- A driver instance serves one run. It takes the run ID from `AgentSandboxDriver(run_id=...)`, which
+  is optional, or from the first call that carries one. A later call with a different run ID raises
+  before it writes.
+- Two runs in one namespace with the same image and the same sandbox type get two templates and two
+  pools. Each run fills its own pool and resizes only its own pool.
+- `AlreadyExists` thus comes only from the same run: a retry, a second thread, or a second process
+  with the same `FleetConfig.run_id`. Processes with one run ID are one run and share its objects,
+  as on Substrate. A reap from one of them deletes the objects of all of them.
+- `reap(run_id)` selects by the run label. It deletes the claims, the pools and the derived
+  templates of the run. It does not delete a template that the driver did not create.
+- `resize_pool`, `unwarm_pool`, `pool_size` and `ensure_template` carry no run ID. They use the run
+  ID of the driver. With none, a step that must create an object raises before it writes, and
+  `unwarm_pool` and `pool_size` find no pool. This is the case of `SandboxFleet.set_pool_replicas`
+  on a new image before any other call.
+
+Pools are not shared between runs. A run does not get the warm replicas of an earlier run, and each
+run pays its own pool fill. The alternative is a pool that outlives a run, with a reap that deletes
+claims only (see [Open decisions](#open-decisions)).
 
 ### Preflight
 
@@ -324,6 +346,10 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - Alternative A, B or C (see [Alternatives](#alternatives)). The plan proposes B.
 - Order of the types after arm64.
 - Windows as containers (this plan) or as a VM in a pod.
+- Templates and pools per run (this plan), or shared between runs. Shared: the names omit the run
+  ID, `reap(run_id)` deletes the claims only, and a different call or an administrator deletes the
+  pools and the templates. Shared pools keep warm replicas across runs. They also need a rule for
+  two runs that resize one pool.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21` and `AD-31` drop.
 - `driver=` only (this plan), or also `FleetConfig(backend="agent-sandbox")` with a lazy import.
