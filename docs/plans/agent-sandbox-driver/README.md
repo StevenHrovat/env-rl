@@ -198,7 +198,7 @@ Three parts:
 | `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                       |
 | `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label and in its name hash. A reap deletes the run's claims, pools and templates, and no object of a different run.              |
 | time to live               | The claim's `lifecycle.shutdownTime` with the shutdown policy `Delete`, renewed by the driver (see [Labels and time to live](#labels-and-time-to-live)).                            |
-| labels                     | The run label on each object. The owner label and the custom labels on each claim. Pod labels are optional.                                                                         |
+| labels                     | The run label on each object. With the fleet labels on, the owner label on each claim, pool and derived template, and the custom labels on each claim. Pod labels are optional.     |
 
 ### Templates and pools on first use
 
@@ -286,7 +286,16 @@ with labels on.
 - `check_labels()` returns. It makes no write.
 - `configure_labels(run_id, owner, labels)` stores the owner and the custom labels. Each claim that
   the driver creates afterward has `ate-env.dev/owner` and the custom labels in its
-  `metadata.labels`, next to the run label. Templates and pools have the run label only.
+  `metadata.labels`, next to the run label.
+- Each pool and each derived template that the driver creates afterward has `ate-env.dev/owner` too,
+  next to the run label. They are per run, and after the claims of a dead client expire they are the
+  objects that an administrator must attribute (see
+  [Cleanup when the client dies](#cleanup-when-the-client-dies)). They do not get the custom labels.
+- The fleet calls `configure_labels` before its first warm call and its first acquire, thus before
+  the first-use step. An object from a direct driver call before `configure_labels` has no owner
+  label. The driver does not change the labels of an object that exists. A pool thus keeps the owner
+  of the process that created it, also when a second process with the same run ID has a different
+  owner.
 - `configure_labels` raises before any write for a `run_id` that is not the run ID of the driver,
   and for a key or a value that is not a valid Kubernetes label. A Kubernetes label value has at
   most 63 characters. The limit of the fleet is 256 bytes, which is the limit of `ate-env-api`.
@@ -343,9 +352,12 @@ cluster, with the pods of the claims and the warm replicas of the pools. No serv
 [What a client-side driver trades](#what-a-client-side-driver-trades)). The plan has four means of
 cleanup. None of them needs the memory of the dead client.
 
-1. **The run label.** Each object has `ate-env.dev/run-id`. With `label_environments=True` each
-   claim also has `ate-env.dev/owner`. A caller that sets `FleetConfig.owner` thus names its team or
-   its job on each claim.
+1. **The run label and the owner label.** Each object has `ate-env.dev/run-id`. With
+   `label_environments=True` each claim, each pool and each derived template also has
+   `ate-env.dev/owner`. A caller that sets `FleetConfig.owner` thus names its team or its job on
+   each object of the run, and the list command below shows it for the pools that are left after the
+   claims expire. Without `label_environments=True` no object has an owner label. Set
+   `label_environments=True` and `FleetConfig.owner` for each run on this driver.
 2. **A reap from any machine.** `AgentSandboxDriver(namespace=...).reap(run_id)` selects the objects
    by the run label and reads no local state. A new process with Kubernetes credentials for the
    namespace can run it, and `verify_teardown(run_id)` reports what is left. A job that starts again
