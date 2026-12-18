@@ -126,8 +126,9 @@ class ProcessServiceServicer:
         the stream ends with a final exit message carrying the finished Process.
         The guest spools the output until it records the exit. It waits only a
         short time (250 ms by default for a process without a PTY) for a
-        descendant that still holds the stdout or stderr of the process, and it
-        drops what that descendant writes later. Following with no interest in
+        descendant that still holds the stdout or stderr of the process. It then
+        reads what each still holds, about 1 MiB at most, and it drops the rest
+        and what that descendant writes later. Following with no interest in
         output (offsets past the end of the spool) is the way to wait for a
         process to exit.
         """

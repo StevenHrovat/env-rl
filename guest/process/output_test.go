@@ -492,7 +492,9 @@ func (r *refillingWriter) Write(p []byte) (int, error) {
 
 // TestOutputCopierDrainStopsAtTheLimit checks the bound behind WF-23: a pipe
 // that a writer keeps full does not hold a drain open. readAvailable copies
-// outputDrainLimit bytes, and one buffer more at most, and returns.
+// outputDrainLimit bytes, and one buffer more at most, and returns. For
+// WF-26, detach then gives the drain limit as the reason while the pipe is
+// open, and no reason once the copier read the pipe to its end of file.
 func TestOutputCopierDrainStopsAtTheLimit(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -518,11 +520,40 @@ func TestOutputCopierDrainStopsAtTheLimit(t *testing.T) {
 	if reason := c.detach(); reason != OutputDetachDrainLimit {
 		t.Fatalf("detach after a drain that stopped at the limit = %q, want %q", reason, OutputDetachDrainLimit)
 	}
+
+	// A second copier stops at the limit too, and then reads the pipe to
+	// its end of file before detach: nothing is lost, so no reason.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+	if _, err := w2.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	dst2 := &refillingWriter{w: w2, limit: 4 * outputDrainLimit}
+	c2 := newOutputCopier(r2, dst2)
+	if eof := c2.readAvailable(buf); eof || !c2.limited.Load() {
+		t.Fatalf("readAvailable on a pipe that stays full: end of file %v, limited %v; want false, true", eof, c2.limited.Load())
+	}
+	dst2.limit = 0 // no more refill
+	w2.Close()
+	go c2.run()
+	select {
+	case <-c2.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copier did not end after the write end closed")
+	}
+	if reason := c2.detach(); reason != "" {
+		t.Fatalf("detach after a drain that stopped at the limit and a copy to the end of file = %q, want no reason", reason)
+	}
 }
 
 // TestOutputCopierDetach checks the copier behind WF-23 after detach: it
 // writes nothing more to the destination, it keeps reading, so the writer
-// does not block on a full pipe, and it ends when the write end closes.
+// does not block on a full pipe, and it ends when the write end closes. For
+// WF-26, detach from an open pipe that the drain emptied gives the grace as
+// the reason.
 func TestOutputCopierDetach(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -540,7 +571,7 @@ func TestOutputCopierDetach(t *testing.T) {
 	if reason := c.detach(); reason != OutputDetachGrace {
 		t.Fatalf("detach from an open pipe = %q, want %q", reason, OutputDetachGrace)
 	}
-	// detach lets go of the destination, so it can be freed while a
+	// detach sets the destination to nil, so it can be freed while a
 	// descendant holds the pipe. The write below shows that the copier
 	// does not use it any more.
 	c.writeMu.Lock()
@@ -697,8 +728,7 @@ func TestOutputCopierDrainWithoutDeadline(t *testing.T) {
 }
 
 // TestOutputCopierDetachAfterEndOfFile checks the copier behind WF-26: a
-// copy that reached end of file lost nothing, so detach gives no reason,
-// also when the grace had passed before the pipe closed.
+// copy that reached end of file lost nothing, so detach gives no reason.
 func TestOutputCopierDetachAfterEndOfFile(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -722,6 +752,34 @@ func TestOutputCopierDetachAfterEndOfFile(t *testing.T) {
 	}
 	if got := dst.String(); got != "all" {
 		t.Fatalf("the destination holds %q, want %q", got, "all")
+	}
+}
+
+// TestOutputCopierDetachAfterDrainToEndOfFile checks the copier behind
+// WF-26 when the drain itself finds the end of file, as reap does for a
+// pipe that closes while the copier is behind: drain and detach come one
+// after the other, and detach must give no reason. A copier that closed
+// drained before done gave a reason here a few times in 3000 runs, so the
+// test repeats.
+func TestOutputCopierDetachAfterDrainToEndOfFile(t *testing.T) {
+	for i := range 3000 {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.WriteString("all"); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		var dst lockedBuffer
+		c := newOutputCopier(r, &dst)
+		go c.run()
+		c.drain()
+		reason := c.detach()
+		<-c.done
+		if reason != "" || dst.String() != "all" {
+			t.Fatalf("run %d: detach = %q with %q in the destination, want no reason and %q", i, reason, dst.String(), "all")
+		}
 	}
 }
 
@@ -857,9 +915,7 @@ func TestWF26StreamLeftOpenIsLoggedAndReported(t *testing.T) {
 }
 
 // TestWF26ReportOutputDetached checks the line and the call of WF-26 for
-// each reason. A drain that stops at its limit needs a writer that never
-// pauses, so no process gives that reason on demand:
-// TestOutputCopierDrainStopsAtTheLimit covers the copier's part.
+// each reason, and that the line has the grace of the tracker.
 func TestWF26ReportOutputDetached(t *testing.T) {
 	logs := captureLog(t)
 	var got detachRecorder
@@ -893,6 +949,128 @@ func TestWF26ReportOutputDetached(t *testing.T) {
 	plain.reportOutputDetached("proc-0c", "stdout", OutputDetachGrace)
 	if lines := linesWith(logs.String(), "process proc-0c:"); len(lines) != 1 {
 		t.Errorf("want 1 line for proc-0c from a tracker without OnOutputDetached; log:\n%s", logs.String())
+	}
+
+	// The line has the grace that the tracker uses.
+	cfg = DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 700 * time.Millisecond
+	slow, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(slow.Close)
+	slow.reportOutputDetached("proc-0d", "stdout", OutputDetachGrace)
+	if lines := linesWith(logs.String(), "process proc-0d:", "700ms"); len(lines) != 1 {
+		t.Errorf("want 1 line for proc-0d with the grace of 700ms; log:\n%s", logs.String())
+	}
+}
+
+// TestWF26DrainLimitIsReported checks WF-26 for a drain that stops at its
+// limit: a child keeps the stdout pipe of its command full, at 1 MiB, and
+// holds its stderr. The test holds the copier of stdout in a write to the
+// spool until reap drains, so the drain finds the limit in the pipe. The
+// tracker reports the drain limit for stdout and the grace for stderr.
+func TestWF26DrainLimitIsReported(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs F_SETPIPE_SZ")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+	logs := captureLog(t)
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	// The process prints the pid of its child and the size of its stdout
+	// pipe on stderr, and exits after the next line on stdin. The child
+	// writes to stdout without pause.
+	proc, err := tracker.Start(StartOptions{Stdin: true, Command: []string{python, "-c", `
+import fcntl, os, sys
+try:
+    fcntl.fcntl(1, 1031, 1 << 20)  # F_SETPIPE_SZ
+except OSError:
+    pass
+size = fcntl.fcntl(1, 1032)  # F_GETPIPE_SZ
+child = os.fork()
+if child == 0:
+    os.close(0)
+    block = b"y" * 65536
+    while True:
+        os.write(1, block)
+os.write(2, b"%d %d\n" % (child, size))
+sys.stdin.readline()
+`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out, _, err := ReadSpool(proc.StderrPath, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line, _, ok := strings.Cut(string(out), "\n"); ok {
+			pidText, sizeText, _ := strings.Cut(line, " ")
+			killAtCleanup(t, pidText)
+			if size, err := strconv.Atoi(sizeText); err != nil {
+				t.Fatalf("first line %q: %v", line, err)
+			} else if size < outputDrainLimit {
+				t.Skipf("the pipe holds %d bytes, less than the drain limit", size)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the process did not print its first line, stderr %q", out)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Hold the copier of stdout in its next write to the spool, as
+	// TestWF23DrainBringsPendingOutputIntoTheSpool does. The child then
+	// fills the pipe and blocks.
+	proc.output.mu.Lock()
+	held := true
+	defer func() {
+		if held {
+			proc.output.mu.Unlock()
+		}
+	}()
+	if _, err := tracker.WriteInput(context.Background(), proc.ProcessID, []byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	for !errors.Is(proc.proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		if time.Now().After(deadline) {
+			t.Fatal("the process did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Let the grace pass and reap reach the drain, with the pipe full.
+	time.Sleep(outputExitGrace + time.Second)
+	if proc.Exited() {
+		t.Fatal("reap recorded the exit while the copier was held in a write")
+	}
+	proc.output.mu.Unlock()
+	held = false
+	select {
+	case <-proc.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the exit was not recorded")
+	}
+	if want := []string{OutputDetachDrainLimit, OutputDetachGrace}; !slices.Equal(got.get(), want) {
+		t.Errorf("OnOutputDetached got %q, want %q for stdout, then stderr", got.get(), want)
+	}
+	logged := logs.String()
+	if lines := linesWith(logged, "process "+proc.ProcessID+":", " stdout ", "reason "+OutputDetachDrainLimit); len(lines) != 1 {
+		t.Errorf("want 1 line for stdout with the reason %s; log:\n%s", OutputDetachDrainLimit, logged)
+	}
+	if lines := linesWith(logged, "process "+proc.ProcessID+":", " stderr ", "reason "+OutputDetachGrace); len(lines) != 1 {
+		t.Errorf("want 1 line for stderr with the reason %s; log:\n%s", OutputDetachGrace, logged)
 	}
 }
 

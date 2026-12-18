@@ -203,7 +203,7 @@ func (p *ProcessState) Exited() bool {
 }
 
 // Done returns a channel closed once the process has exited, its exit is
-// recorded and its output is complete in the log spool.
+// recorded and its log spool is final.
 func (p *ProcessState) Done() <-chan struct{} { return p.done }
 
 // reapWaitTimeout bounds how long Signal, WriteInput and Resize wait for reap
@@ -303,8 +303,9 @@ type Tracker struct {
 
 	// outputGrace is how long reap waits for the output pipes of an exited
 	// process to reach end of file before it records the exit:
-	// config.OutputExitGrace, or outputExitGrace when that is zero. A test
-	// sets it to zero for no grace, which the configuration cannot ask for.
+	// config.OutputExitGrace, or outputExitGrace when that is zero. Tests
+	// also set it here, to zero for no grace, which the configuration
+	// cannot ask for.
 	outputGrace time.Duration
 }
 
@@ -645,10 +646,10 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 			}
 		}
 		cancel()
-		// Then bring what the pipes hold now into the spool, so a reader
-		// that sees the exit also sees all output up to this point, and
-		// close the spool to the copiers: a reader that sees the exit can
-		// take the spool as complete.
+		// Then bring what the pipes hold now into the spool, up to
+		// outputDrainLimit for each, so a reader that sees the exit also
+		// sees the output up to this point, and close the spool to the
+		// copiers: a reader that sees the exit can take the spool as final.
 		for _, c := range copiers {
 			c.drain()
 		}
@@ -691,7 +692,7 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	close(state.done)
 	state.output.notify()
 
-	// The spool is complete: copyPTY ended, or the copiers are detached. A
+	// The spool is final: copyPTY ended, or the copiers are detached. A
 	// reader does not need the sync: it reads the spool through the same
 	// file system. A descendant that still holds the pipes keeps its two
 	// copiers and their read ends, which drop what it writes, until it
@@ -705,8 +706,9 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 // reportOutputDetached logs that the copy of one output stream of a process
 // stopped before the end of file, and calls TrackerConfig.OnOutputDetached.
 // Without it, a command whose output a child still carried would return
-// that output cut, with nothing to tell (WF-26). The line has the process
-// ID and sizes only: no command line and no output.
+// that output cut, and nothing would show it (WF-26). The line has the
+// process ID, the stream, the reason, and the grace or the limit. It has no
+// command line and no output.
 func (t *Tracker) reportOutputDetached(processID, stream, reason string) {
 	switch reason {
 	case OutputDetachDrainLimit:

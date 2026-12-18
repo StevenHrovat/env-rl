@@ -50,7 +50,9 @@ const (
 	// OutputDetachGrace: the stream was still open at the end of the output
 	// grace.
 	OutputDetachGrace = "grace"
-	// OutputDetachDrainLimit: the drain stopped at outputDrainLimit.
+	// OutputDetachDrainLimit: the drain copied outputDrainLimit bytes and
+	// stopped. The pipe can hold more output, which the copier drops. The
+	// drain does not look, so the pipe can also be empty.
 	OutputDetachDrainLimit = "drain_limit"
 )
 
@@ -73,7 +75,8 @@ type outputCopier struct {
 
 	// drained is closed once a drain has emptied the pipe or read
 	// outputDrainLimit bytes, or at the end of the copy. done is closed at
-	// the end of the copy, after drained.
+	// the end of the copy, before drained: a drain that returns because the
+	// copy ended finds done closed, so detach gives no reason for it.
 	drained   chan struct{}
 	done      chan struct{}
 	drainOnce sync.Once
@@ -114,9 +117,10 @@ func (c *outputCopier) write(p []byte) {
 // why the copy stopped before the end of file: OutputDetachDrainLimit after
 // a drain that stopped at its limit, else OutputDetachGrace. The copy can
 // end right after that with no output dropped, when the last holder closes
-// the pipe and leaves nothing in it.
+// the pipe and leaves nothing in it, or closed it before a drain that
+// stopped at its limit with the pipe just empty.
 //
-// detach also lets go of the destination, so the garbage collector can
+// detach also sets the destination to nil, so the garbage collector can
 // free it while a descendant keeps the pipe open.
 func (c *outputCopier) detach() (reason string) {
 	c.writeMu.Lock()
@@ -139,8 +143,8 @@ func (c *outputCopier) detach() (reason string) {
 
 // run copies until EOF or a read error, then closes the read end.
 func (c *outputCopier) run() {
-	defer close(c.done)
 	defer c.markDrained()
+	defer close(c.done) // before drained: see the fields
 	defer c.r.Close()
 	buf := make([]byte, 32*1024)
 	for {

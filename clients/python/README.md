@@ -631,11 +631,11 @@ child it left in the background (`server &`) still runs. Once the exit is
 reported, a signal, `kill()` and the timeout of the command no longer reach
 that child: to stop it, run a command that kills it. The guest drops what
 the child writes to the stdout or stderr of the command after that. The guest
-waits 250 ms for a child that still holds them, so output that a child carries
-for longer is missing from a result with exit code 0: the reader of
-`exec > >(slow-filter)`, or the child of a command that forks and exits
-(`setsid` as the command). The guest logs each such stream with the process
-ID, and counts it in `ate_env_guest_process_output_detached_total`
+waits at most 250 ms for a child that still holds them, so output that a
+child carries for longer is missing from a result with exit code 0: the
+reader of `exec > >(slow-filter)`, or the child of a command that forks and
+exits (`setsid` as the command). The guest logs each such stream with the
+process ID, and counts it in `ate_env_guest_process_output_detached_total`
 (`--enable-metrics` on the guest). Make the command wait for such a child, or
 send that output to a file.
 
