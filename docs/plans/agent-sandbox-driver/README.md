@@ -615,8 +615,10 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   cluster.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21`, `AD-31` and `AD-42` drop.
-- A `run()` with no loaded task and an egress policy returns an empty list (this plan), or raises
-  `PreflightError`. The second needs a check in `run()` of both fleets that is not on the path of
-  the label and time-to-live hooks.
+- With no loaded task and an egress policy, `AsyncSandboxFleet.run()` with each strategy and
+  `SandboxFleet.run(strategy="none")` return an empty list (this plan), or raise `PreflightError`.
+  The second needs a check in `run()` of both fleets that is not on the path of the label and
+  time-to-live hooks. The other strategies of `SandboxFleet.run()` call `setup()` or `preflight()`
+  and raise `PreflightError` in both cases (see [Preflight](#preflight)).
 - PR 1b (this plan), or no label change. Without PR 1b the run report and the fleet's metrics name
   the backend `substrate`, and `AD-41` drops.
