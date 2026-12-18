@@ -40,7 +40,7 @@ type wakeAttempt struct {
 	start, done   time.Time
 	answered      bool      // the guest answered the probe
 	unavailable   bool      // the probe answered Unavailable
-	noCapacity    bool      // ... with the router's "no worker has room" text
+	noCapacity    bool      // ... with one of the router's two no-capacity texts (WF-25)
 	routerCrashed bool      // ... with the router's ACTOR_STATE_CRASHED text
 	ctxEnded      bool      // caller ctx ended before or during the parked probe
 	readCtxEnded  bool      // caller ctx ended before readStatus completed
@@ -217,7 +217,13 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 			perr = status.Error(codes.NotFound, "no such process")
 		case step.answer <= 3:
 			a.unavailable, a.noCapacity = true, true
-			perr = status.Error(codes.Unavailable, "503: "+routerNoCapacityText)
+			// WF-25: both texts are no-capacity answers, and a run can
+			// hold both.
+			text := routerNoCapacityText
+			if step.answer == 3 {
+				text = routerActorDoesNotFitText
+			}
+			perr = status.Error(codes.Unavailable, "503: "+text)
 		case step.answer <= 5:
 			a.unavailable, a.routerCrashed = true, true
 			perr = status.Error(codes.Unavailable, "503: actor ns/env unavailable: AssignWorker prerequisite not met for Actor: ns/env "+routerActorCrashedText+" want ACTOR_STATE_SUSPENDED)")

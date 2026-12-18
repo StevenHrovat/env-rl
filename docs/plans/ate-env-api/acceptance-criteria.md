@@ -29,7 +29,8 @@ the Go client, Python client, and CLI, `AE-27` covering `guest/process`, `AE-28`
 covering the Go and Python clients, `AE-33` covering the Python client, and `AE-17`, `EM-2` and
 `WF-18` covering `ate-env manifest`) and names the tests that check it on every pull request in the
 Go job (`go test -race ./...`), with Python client checks in the Python job. `AE-30` and `WF-20` are
-manual cluster runs.
+manual cluster runs. `WF-25` (an actor larger than every eligible worker counts as no-capacity,
+issue #255) is met by #PRNUM.
 
 ## Derived image templates
 
@@ -306,8 +307,8 @@ defaults is not in these criteria.
 
 Substrate `v1.1.0` answers `the actor is larger than every eligible worker` when an actor exceeds
 each eligible worker. `v1.0.0` answered `no worker has room for the actor` for it. `WF-25` counts
-both texts as no-capacity (#255). A start failure of its own for an actor that can never fit is not
-in these criteria.
+both texts as no-capacity (issue #255). A start failure of its own for an actor that can never fit
+is not in these criteria.
 
 ### Criteria
 

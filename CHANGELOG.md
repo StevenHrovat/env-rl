@@ -1916,7 +1916,7 @@ user needs to know across them.
   call now fails after the grace with `ResourceExhausted` and the
   `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
   `-wake-budget` and had no trailer. Without the grace the call still waits the
-  wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, #255).
+  wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)

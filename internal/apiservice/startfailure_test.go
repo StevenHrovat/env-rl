@@ -194,7 +194,7 @@ func TestNoCapacityThatClearsWithinTheGraceWakes(t *testing.T) {
 func TestWF25ActorLargerThanEveryWorkerFailsAfterTheGrace(t *testing.T) {
 	te := newFullTestEnv(t)
 	te.srv.WakeNoCapacityGrace = 500 * time.Millisecond
-	te.srv.WakeBudget = 10 * time.Second // a text that does not count fails here, not at the default budget
+	te.srv.WakeBudget = 10 * time.Second // a text that does not count fails at this budget
 	te.router.NotRunningBody = func(id string) string {
 		return strings.Replace(doesNotFit, "%s", id, 1)
 	}
@@ -224,7 +224,7 @@ func TestWF25ActorLargerThanEveryWorkerFailsAfterTheGrace(t *testing.T) {
 // between them still fails the call at the grace.
 func TestWF25BothNoCapacityTextsContinueOneRun(t *testing.T) {
 	te := newFullTestEnv(t)
-	te.srv.WakeNoCapacityGrace = 500 * time.Millisecond
+	te.srv.WakeNoCapacityGrace = time.Second
 	te.srv.WakeBudget = 10 * time.Second
 	var probes atomic.Int32
 	te.router.NotRunningBody = func(id string) string {
@@ -250,8 +250,8 @@ func TestWF25BothNoCapacityTextsContinueOneRun(t *testing.T) {
 	if n := probes.Load(); n < 2 {
 		t.Fatalf("%d probes: the run must hold both texts for this test to mean something", n)
 	}
-	if elapsed < 500*time.Millisecond || elapsed > 3*time.Second {
-		t.Errorf("took %s, want about the 500ms grace: a change of text must not restart the run", elapsed)
+	if elapsed < time.Second || elapsed > 5*time.Second {
+		t.Errorf("took %s, want about the 1s grace: a change of text must not restart the run", elapsed)
 	}
 }
 

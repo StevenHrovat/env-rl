@@ -275,7 +275,7 @@ const wakeProbeProcessID = "ate-env-wake-probe"
 // said for that long that no worker has room for the actor, or that the
 // actor is larger than each eligible worker (routerNoCapacity;
 // ResourceExhausted). Without the grace both wait the whole WakeBudget, as
-// capacity can come back.
+// room, or a larger worker, can come.
 //
 // With Metrics set, a wait (a first probe that found the guest unreachable)
 // is observed in ate_env_api_wake_wait_seconds with its outcome, and the
@@ -323,9 +323,10 @@ func (s *Server) awaitWake(ctx context.Context, atespace, id string,
 		runningBudget = DefaultWakeRunningBudget
 	}
 	var runningSince time.Time // first attempt that saw the actor RUNNING
-	// When the first probe of the current run of no-room answers started:
-	// the router parks a probe for its parking budget before it answers
-	// no-room, so that wait counts toward the grace.
+	// When the first probe of the current run of no-capacity answers
+	// started: the router parks a probe for its parking budget before it
+	// answers no-room, so that wait counts toward the grace. The router
+	// does not park an actor that is larger than each eligible worker.
 	var noCapacitySince time.Time
 	lastStateText := ""    // the last state the control plane reported, for errors
 	loggedReadErr := false // a transient state-read error was logged
