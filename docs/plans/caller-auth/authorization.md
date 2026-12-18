@@ -176,7 +176,8 @@ What stays open:
 - Without a policy file, `token:static` or `anonymous` reads the server info and the worker pools of
   the whole cluster, as on `main`.
 - A stream that is open when its binding is removed stays open until it ends (`CA-38`, `CA-39`). To
-  end such streams at once, the operator restarts `ate-env-api`.
+  end such streams, the operator restarts `ate-env-api`. A pod that shuts down waits up to 20 s for
+  its open streams and then closes them (`AE-41`).
 - An OIDC token stays valid until its `exp`, because the server verifies it offline. Removing the
   principal's bindings denies its next request. Against a stolen token, the operator also keeps
   token lifetimes short, for example a projected ServiceAccount token's `expirationSeconds`.

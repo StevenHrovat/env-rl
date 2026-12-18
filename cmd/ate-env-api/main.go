@@ -552,34 +552,81 @@ func main() {
 		}()
 	}
 
-	go func() {
-		<-ctx.Done()
-		grpcServer.GracefulStop()
-		_ = srv.Shutdown(context.Background())
-		if metricsSrv != nil {
-			_ = metricsSrv.Shutdown(context.Background())
-		}
-	}()
-
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		exitErr = fmt.Errorf("server error: %w", err)
 		return
 	}
 	log.Printf("ate-env-api %s listening on %s (TLS %v, ateapi %s, atenet %s, atenet CONNECT %q, router TLS %v)", apisvc.Info.Version, ln.Addr(), listenerTLS != nil, *ateapi, *atenet, *atenetConn, routerTLS != nil)
-	if listenerTLS != nil {
-		// The certificate comes from srv.TLSConfig.GetCertificate.
-		err = srv.ServeTLS(ln, "", "")
-	} else {
-		err = srv.Serve(ln)
-	}
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveAndDrain(ctx, srv, ln, metricsSrv, shutdownDrainTimeout); err != nil {
 		exitErr = fmt.Errorf("server error: %w", err)
 		return
 	}
 	if err := serveErr.Load(); err != nil {
 		exitErr = *err
 	}
+}
+
+// shutdownDrainTimeout is how long ate-env-api waits for the requests in
+// flight after SIGTERM or an interrupt, before it closes their connections.
+// The Deployment of `ate-env manifest` sets no terminationGracePeriodSeconds,
+// so the kubelet sends SIGKILL 30 seconds after SIGTERM, the Kubernetes
+// default. 20 seconds leave 10 for what main runs after the drain: the OTel
+// flush, which takes up to 5 seconds, and the Close of the clients.
+const shutdownDrainTimeout = 20 * time.Second
+
+// serveAndDrain serves srv on ln until the server fails or ctx is done. A
+// failure of the server is returned at once.
+//
+// When ctx is done, srv.Shutdown closes the listener, sends GOAWAY on each
+// HTTP/2 connection and waits for the open requests, for at most drainTimeout
+// (AE-40). The gRPC server is mounted on srv with ServeHTTP, so srv owns its
+// connections and this shutdown is the shutdown of the gRPC server too.
+// GracefulStop and Stop on a gRPC server mounted that way end each open call
+// at once with a response that gRPC clients report as Unknown, so main calls
+// neither.
+//
+// A request that is still open after drainTimeout gets its connection closed
+// (AE-41), which a gRPC client reports as Unavailable. net/http does not
+// track a hijacked connection, such as a WebSocket through the port proxy:
+// it stays open during the wait and ends when the process exits.
+//
+// serveAndDrain returns after the shutdown is complete, so main does not
+// exit while requests drain. A shutdown is not an error.
+func serveAndDrain(ctx context.Context, srv *http.Server, ln net.Listener, metricsSrv *http.Server, drainTimeout time.Duration) error {
+	served := make(chan error, 1)
+	go func() {
+		if srv.TLSConfig != nil {
+			// The certificate comes from srv.TLSConfig.GetCertificate.
+			served <- srv.ServeTLS(ln, "", "")
+		} else {
+			served <- srv.Serve(ln)
+		}
+	}()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("shutting down: waiting up to %s for the requests in flight", drainTimeout)
+	sctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		log.Printf("shutting down: closing the connections that are still open: %v", err)
+		if err := srv.Close(); err != nil {
+			log.Printf("shutting down: %v", err)
+		}
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(sctx); err != nil {
+			log.Printf("shutting down: metrics server: %v", err)
+		}
+	}
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // metricsReadHeaderTimeout bounds how long the metrics listener waits for a

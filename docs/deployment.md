@@ -824,7 +824,8 @@ kubelet updates the mounted directory, with no pod restart. A file that fails to
 keeps the last valid policy and logs the error once. While replicas wait for their kubelet sync, a
 removed binding can stay in effect on some of them, and streams that are already open stay open
 until they end. Run `kubectl -n ate-env rollout restart deploy/ate-env-api` to apply a removal on
-all replicas at once and end open streams.
+all replicas at once and end open streams. A pod that shuts down waits up to 20 s for its open
+streams and then closes them.
 
 Upgrading an existing deployment to a policy:
 
