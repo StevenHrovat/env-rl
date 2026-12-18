@@ -492,11 +492,24 @@ controller creates again has the name of its `Sandbox`, thus the same name and a
 - When the exec fails to start, or its stream ends with no status, the runtime reads the pod one
   time. A missing pod raises `SandboxLostError` with the reason `deleted`. A different UID raises it
   with the reason `replaced`. The same UID raises an infrastructure error.
-- `PodExecRuntime` overrides `is_alive()`. The default of `RuntimeGuestHook` returns true and reads
-  nothing, thus a replaced pod reads as alive. The override reads the pod one time and runs no
-  command. It returns false for a missing pod and for a different UID, and true for the recorded
-  UID. An API server failure raises an infrastructure error, thus a failed read does not read as a
-  dead sandbox. On a closed runtime it returns false and makes no request.
+- `PodExecRuntime` overrides `is_alive(timeout: float | timedelta | None = None)`, with the
+  signature of `RuntimeGuestHook.is_alive`. `SandboxHandle.is_alive` passes `timeout=` by keyword,
+  thus an override without the parameter raises `TypeError`. The default of `RuntimeGuestHook`
+  returns true and reads nothing, thus a replaced pod reads as alive. The override reads the pod one
+  time and runs no command.
+  - `timeout`, in seconds or as a `timedelta`, is the request timeout of the pod read. `None` uses
+    the default request timeout of the runtime. A negative, NaN or infinite value raises
+    `ValueError` before the request, as on the Substrate runtime.
+  - It returns false for a missing pod and for a different UID.
+  - For the recorded UID it returns false when the pod phase is `Failed` or `Succeeded`, or when the
+    pod has a `deletionTimestamp` (a pod that terminates). No container of such a pod takes a new
+    exec, or the pod goes away soon.
+  - For the recorded UID it returns true in each other case. It does not read the `Ready` condition,
+    because a pod that is not ready can become ready again.
+  - An API server failure and a read that passes `timeout` raise an infrastructure error, thus a
+    failed read does not read as a dead sandbox.
+  - On a closed runtime it returns false and makes no request.
+  - `is_alive_async` has the same parameter and the same results.
 
 The window that stays open is in [Risks](#risks).
 
