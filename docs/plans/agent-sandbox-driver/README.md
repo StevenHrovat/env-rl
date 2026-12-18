@@ -2,7 +2,7 @@
 
 Status: plan, 2026-12-17, checked against `main` at `3fef899f` and Agent Sandbox at `ebff9e3b`.
 Nothing here is on `main`. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md)
-(`AD-1` to `AD-48`), all open.
+(`AD-1` to `AD-49`), all open.
 
 ## Goal
 
@@ -473,7 +473,7 @@ PR 1a and PR 1b are the only changes to `ate_env_rl` source in this plan.
 - `cwd` and `env` apply through a wrapper command.
 - `write_file` and `read_file_bytes` use the stdin and stdout of an exec, with a documented size
   limit.
-- A pod that is gone or replaced raises a lost-sandbox error. An API server failure raises an
+- A pod that is gone or replaced raises `SandboxLostError`. An API server failure raises an
   infrastructure error. Neither becomes an exit code (see [Pod identity](#pod-identity)).
 
 ### Pod identity
@@ -485,8 +485,13 @@ controller creates again has the name of its `Sandbox`, thus the same name and a
 - `exec`, `stream_process`, `write_file` and `read_file_bytes` do not read the pod before the exec.
   A call that succeeds makes one API request.
 - When the exec fails to start, or its stream ends with no status, the runtime reads the pod one
-  time. A missing pod or a different UID raises a lost-sandbox error. The same UID raises an
-  infrastructure error.
+  time. A missing pod raises `SandboxLostError` with the reason `deleted`. A different UID raises it
+  with the reason `replaced`. The same UID raises an infrastructure error.
+- `PodExecRuntime` overrides `is_alive()`. The default of `RuntimeGuestHook` returns true and reads
+  nothing, thus a replaced pod reads as alive. The override reads the pod one time and runs no
+  command. It returns false for a missing pod and for a different UID, and true for the recorded
+  UID. An API server failure raises an infrastructure error, thus a failed read does not read as a
+  dead sandbox. On a closed runtime it returns false and makes no request.
 
 The window that stays open is in [Risks](#risks).
 
