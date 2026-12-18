@@ -278,7 +278,9 @@ environment instead of scoring it:
 | No worker has room to run the environment, or the environment is larger than every eligible worker | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
 
 `--wake-no-capacity-grace` defaults to 0: a full fleet keeps waiting for the whole `--wake-budget`,
-since capacity can come back as nodes scale up or other environments stop. The Python SDK turns
+since capacity can come back as nodes scale up or other environments stop. An environment that is
+larger than every eligible worker waits the same way, until a larger worker comes or the budget
+ends. The Python SDK turns
 both into a retryable `SandboxStartError` whose `reason` is the trailer's value. Port-proxy requests
 wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 [Reaching a service inside an environment](./port-proxy.md)).

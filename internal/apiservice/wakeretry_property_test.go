@@ -68,7 +68,7 @@ const (
 // TestAwaitWakeProperties drives awaitWake (ensureAwake's loop) with generated
 // router answers, probe latencies, control-plane states, state-read latencies
 // and errors, budgets and caller cancellations/deadlines on synctest's fake
-// clock, checking WF-1 to WF-7 and WF-17
+// clock, checking WF-1 to WF-7, WF-17 and WF-25
 // (docs/plans/ate-env-api/acceptance-criteria.md) after every run:
 //
 //   - WF-1: a probe the guest answers ends the wait at once, with no error.
@@ -103,6 +103,9 @@ const (
 //     follow-up state read fails transiently (error or read timeout), the wait
 //     fails at once with FailedPrecondition and StartFailureCrashed carrying
 //     the router error text; non-matching Unavailable backs off per WF-5.
+//   - WF-25: a no-capacity answer carries one of two router texts, and the
+//     checks of WF-3 and WF-4 hold for each text and for a run that holds
+//     both.
 func TestAwaitWakeProperties(t *testing.T) {
 	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue {
 		_ = f.Value.Set("2000")
@@ -116,7 +119,8 @@ func TestAwaitWakeProperties(t *testing.T) {
 }
 
 // wakeStep is what one probe meets: its latency, the router's answer
-// (0: the guest answers; 1-3: no room; 4-5: ACTOR_STATE_CRASHED; 6-9: another Unavailable), and the
+// (0: the guest answers; 1-3: no capacity, with the no-room text for 1 and 2 and the
+// larger-than-every-worker text for 3 (WF-25); 4-5: ACTOR_STATE_CRASHED; 6-9: another Unavailable), and the
 // state the control plane reports after an unreachable probe (an index into
 // wakeStateWeights), after readLatency, or the error it answers instead (an
 // index into wakeReadErrs).
