@@ -407,12 +407,20 @@ The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
 The fleet calls the hook where it calls the label and time-to-live hooks, when
 `FleetConfig.egress_policy` is set or a loaded task has a policy:
 
-| Function of both fleets                                                          | Paths that it covers                                                                                                                                | Result with this driver                                                                                             |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `_ensure_server_features()`, `_ensure_server_features_async()`                   | `preflight()`, `setup()`, each warm call with more than zero replicas, each acquire, and `run()` with a loaded task, with each strategy, `none` too | `PreflightError` with the message of the hook, as for the label and time-to-live hooks. No object exists.           |
-| `_server_feature_preflight_checks()`, `_server_feature_preflight_checks_async()` | `preflight_report()`                                                                                                                                | A check with the name `egress_policy` and the status `failed`. `strict=True` raises `PreflightError` that names it. |
+| Function of both fleets                                                          | Paths that it covers                                                                                                                                | Result with this driver                                                                                                                                                            |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `_ensure_server_features()`, `_ensure_server_features_async()`                   | `preflight()`, `setup()`, each warm call with more than zero replicas, each acquire, and `run()` with a loaded task, with each strategy, `none` too | `PreflightError` with the message of the hook, as for the label and time-to-live hooks. No object exists.                                                                          |
+| `_server_feature_preflight_checks()`, `_server_feature_preflight_checks_async()` | `preflight_report()`                                                                                                                                | A check with the name `egress_policy` and the status `failed`, or `skipped` after a failed connectivity check. With `failed`, `strict=True` raises `PreflightError` that names it. |
 
-PR 1a also adds the policy condition to the early return of the two functions.
+PR 1a also changes how the two functions return:
+
+- The first return, for a fleet with no labels and no time to live, gets the policy condition.
+- The egress check is not part of the combined path. For a driver with `verify_server_features` or
+  `check_server_features`, the functions make one call for labels and time to live together.
+  `_server_feature_preflight_checks()` returns from that path. The egress check runs on that path
+  too, and with only one of the two features on.
+- After a failed connectivity check, `_server_feature_preflight_checks()` calls no hook and reports
+  each check as `skipped`. The `egress_policy` check is `skipped` there too.
 
 A fleet with `strategy="none"` and a loaded task thus fails in `run()` before the first acquire,
 with no call of `preflight()` by the caller. A task with a policy that `add_tasks` loads after
