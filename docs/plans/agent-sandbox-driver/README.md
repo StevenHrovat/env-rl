@@ -395,8 +395,8 @@ the Kubernetes API server and not to `ate-env-api`.
   at most the number of instances that the fleet holds, which `FleetConfig.max_concurrent` bounds.
 - **Schedule.** Each claim is due one third of the time to live after its last renewal that
   succeeded. One thread of the driver holds the queue, ordered by the earliest `shutdownTime`. The
-  first due time of a claim has a random offset, thus the claims of one burst of acquires do not come due
-  together.
+  first due time of a claim has a random offset, thus the claims of one burst of acquires do not
+  come due together.
 - **Bounded concurrency.** At most `renewal_concurrency` requests are in flight, an argument of
   `AgentSandboxDriver` with the default 16 of the Substrate driver. The connection pool of the
   renewal client has that size. Each request has a timeout of the smaller of 10 s and one third of
