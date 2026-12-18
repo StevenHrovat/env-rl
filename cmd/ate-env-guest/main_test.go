@@ -16,13 +16,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/agent-substrate/env/guest"
+	"github.com/agent-substrate/env/guest/process"
+	"github.com/agent-substrate/env/internal/telemetry"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -116,5 +122,89 @@ func TestServerHealthzAndGRPC(t *testing.T) {
 	}
 	if writeRes.BytesWritten != int64(len("hello world")) {
 		t.Fatalf("expected %d bytes, got %d", len("hello world"), writeRes.BytesWritten)
+	}
+}
+
+// TestWF26GuestCountsOutputDetached checks WF-26 through the guest server
+// with the metrics that --enable-metrics wires: a command that leaves a
+// descendant with its stdout and stderr adds 2 to
+// ate_env_guest_process_output_detached_total{reason="grace"}. The reasons
+// of guest/process are the ones the family has from the start, so no reason
+// makes a series that the documentation does not name.
+func TestWF26GuestCountsOutputDetached(t *testing.T) {
+	tempDir := t.TempDir()
+	metrics := telemetry.NewGuestMetrics()
+	grpcServer, cleanup, err := guest.NewServer(guest.Config{
+		Workspace:               tempDir,
+		LogDir:                  tempDir,
+		EnableProcess:           true,
+		OnProcessExit:           metrics.ObserveProcess,
+		OnProcessOutputDetached: metrics.CountOutputDetached,
+	})
+	if err != nil {
+		t.Fatalf("failed to initialize guest server: %v", err)
+	}
+	t.Cleanup(cleanup)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	go func() { _ = grpcServer.Serve(lis) }()
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("failed to dial gRPC: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := ateenvv1alpha.NewProcessServiceClient(conn)
+
+	ctx := context.Background()
+	proc, err := client.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{Command: []string{"sh", "-c", `sleep 30 & echo $!`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.StreamProcessOutput(ctx, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: proc.GetProcessId(), Follow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout strings.Builder
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream recv: %v", err)
+		}
+		stdout.Write(msg.GetStdout())
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
+	if err != nil {
+		t.Fatalf("descendant pid from output %q: %v", stdout.String(), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+
+	series := func() map[string]float64 {
+		t.Helper()
+		mfs, err := metrics.Registry().Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]float64{}
+		for _, mf := range mfs {
+			if mf.GetName() != telemetry.MetricGuestProcessOutputDetachedTotal {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				got[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+		return got
+	}
+	if got := series(); len(got) != 2 || got[process.OutputDetachGrace] != 2 || got[process.OutputDetachDrainLimit] != 0 {
+		t.Errorf("%s = %v after the exit, want %s 2 and %s 0", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachGrace, process.OutputDetachDrainLimit)
+	}
+	metrics.CountOutputDetached(process.OutputDetachDrainLimit)
+	if got := series(); len(got) != 2 || got[process.OutputDetachDrainLimit] != 1 {
+		t.Errorf("%s = %v after one %s, want that reason at 1 and no third series", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachDrainLimit)
 	}
 }

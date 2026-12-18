@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +87,22 @@ type TrackerConfig struct {
 	// OnExit, if set, is called once per process after it is reaped, with
 	// its run time and how it ended: one of the ExitClass values.
 	OnExit func(d time.Duration, exitClass string)
+	// OutputExitGrace is how long the tracker waits, after a process started
+	// without a PTY exited, for a descendant that still holds the stdout or
+	// stderr of the process to close them, before it records the exit. The
+	// tracker drops what is written to them after that. Zero means 250 ms,
+	// and NewTracker refuses a negative value. The process keeps its
+	// concurrency slot during the grace. With a grace of reapWaitTimeout
+	// (1 s) or more, SignalProcess and WriteProcessInput on a process that
+	// is gone can return during the grace, before the exit is recorded: the
+	// first with no error, the second with ErrStdinClosed.
+	OutputExitGrace time.Duration
+	// OnOutputDetached, if set, is called once for each output stream
+	// (stdout, stderr) that had not reached end of file when the tracker
+	// stopped its copy, with the reason: OutputDetachGrace or
+	// OutputDetachDrainLimit. The tracker also logs each one. The call
+	// comes before the exit is recorded, so it must not block.
+	OnOutputDetached func(reason string)
 }
 
 // How a process ended, as passed to TrackerConfig.OnExit. A bounded
@@ -286,7 +303,8 @@ type Tracker struct {
 
 	// outputGrace is how long reap waits for the output pipes of an exited
 	// process to reach end of file before it records the exit:
-	// outputExitGrace, except in a test that holds reap there.
+	// config.OutputExitGrace, or outputExitGrace when that is zero. A test
+	// sets it to zero for no grace, which the configuration cannot ask for.
 	outputGrace time.Duration
 }
 
@@ -294,6 +312,13 @@ type Tracker struct {
 func NewTracker(cfg TrackerConfig) (*Tracker, error) {
 	if cfg.LogDir == "" {
 		cfg.LogDir = filepath.Join(os.TempDir(), "ate-jobs")
+	}
+	outputGrace := cfg.OutputExitGrace
+	switch {
+	case outputGrace < 0:
+		return nil, fmt.Errorf("OutputExitGrace is negative: %v", outputGrace)
+	case outputGrace == 0:
+		outputGrace = outputExitGrace
 	}
 	if err := os.MkdirAll(cfg.LogDir, 0755); err != nil {
 		return nil, fmt.Errorf("creating log directory: %w", err)
@@ -303,7 +328,7 @@ func NewTracker(cfg TrackerConfig) (*Tracker, error) {
 		config:      cfg,
 		processes:   make(map[string]*ProcessState),
 		stopPruner:  make(chan struct{}),
-		outputGrace: outputExitGrace,
+		outputGrace: outputGrace,
 	}
 	go t.prunerLoop()
 	return t, nil
@@ -572,7 +597,8 @@ func copyPTY(ptmx *os.File, dst io.Writer, done chan<- struct{}) {
 // The exit waits for a descendant that still holds the output for
 // outputGrace at most, and not for the spool sync (#43). What such a
 // descendant writes after that is dropped, as it is for a PTY: the spool
-// does not change once the exit is recorded.
+// does not change once the exit is recorded. reap reports each stream that
+// it leaves before its end of file (reportOutputDetached).
 func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File, copiers []*outputCopier) {
 	// Wait returns once the process is reaped: the output goes through the
 	// tracker's own pipes or a PTY, so os/exec has no copier to wait for.
@@ -626,8 +652,11 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 		for _, c := range copiers {
 			c.drain()
 		}
-		for _, c := range copiers {
-			c.detach()
+		streams := [...]string{"stdout", "stderr"} // the order of copiers in Start
+		for i, c := range copiers {
+			if reason := c.detach(); reason != "" {
+				t.reportOutputDetached(state.ProcessID, streams[i], reason)
+			}
 		}
 	}
 
@@ -671,6 +700,25 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	_ = stderrFile.Sync()
 	_ = stdoutFile.Close()
 	_ = stderrFile.Close()
+}
+
+// reportOutputDetached logs that the copy of one output stream of a process
+// stopped before the end of file, and calls TrackerConfig.OnOutputDetached.
+// Without it, a command whose output a child still carried would return
+// that output cut, with nothing to tell (WF-26). The line has the process
+// ID and sizes only: no command line and no output.
+func (t *Tracker) reportOutputDetached(processID, stream, reason string) {
+	switch reason {
+	case OutputDetachDrainLimit:
+		log.Printf("guest/process: process %s: the drain of %s at the exit stopped at its limit of %d bytes (reason %s); the guest drops what the pipe still holds and what is written to it later",
+			processID, stream, outputDrainLimit, reason)
+	default:
+		log.Printf("guest/process: process %s: %s was still open at the end of the output grace of %v (reason %s); the guest drops what is written to it later",
+			processID, stream, t.outputGrace, reason)
+	}
+	if t.config.OnOutputDetached != nil {
+		t.config.OnOutputDetached(reason)
+	}
 }
 
 // exitClassOf classifies a reaped process for TrackerConfig.OnExit.

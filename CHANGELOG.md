@@ -690,9 +690,19 @@ user needs to know across them.
   background service to a file. Once the exit is reported, the timeout of
   the command is stopped and `SignalProcess` returns `FailedPrecondition`,
   so neither kills such a child: run a command that kills it. A PTY process
-  is unchanged. Environments get this with a guest image from this release;
-  a golden snapshot keeps the guest it was baked with (`WF-22` to `WF-24`,
-  #43).
+  is unchanged. Output that a child carries for longer than the 250 ms is
+  thus missing from a result with exit code 0: the reader of
+  `exec > >(slow-filter)`, or the child of a command that forks and exits
+  (`setsid` as the command). The guest makes that visible. For each stdout
+  or stderr that is still open when it reports the exit, it logs the process
+  ID, the stream and the reason, and with `--enable-metrics` it counts the
+  stream in the new `ate_env_guest_process_output_detached_total{reason}`
+  (`grace`, or `drain_limit` when the last read stopped at 1 MiB). A stream
+  that a background service holds and never writes to counts too.
+  `TrackerConfig.OutputExitGrace` in `guest/process` sets the 250 ms;
+  `ate-env-guest` has no flag for it. Environments get this with a guest
+  image from this release; a golden snapshot keeps the guest it was baked
+  with (`WF-22` to `WF-24`, `WF-26`, `WF-27`, #43).
 - `clients/python`: guest calls on a Substrate `SandboxHandle` /
   `SubstrateEnvClientRuntime` (`exec`, `exec_async`, `write_file`,
   `write_file_async`, `read_file_bytes`, `read_file_bytes_async`, and

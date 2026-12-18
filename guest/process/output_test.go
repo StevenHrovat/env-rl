@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -255,12 +257,13 @@ func TestWF23StreamEndsAtExitWhileDescendantWrites(t *testing.T) {
 // TestBackgroundServiceOutlivesItsCommand is the same for a descendant with
 // its output redirected.
 func TestWF24TimeoutDoesNotKillDescendantAfterExit(t *testing.T) {
-	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 3 * time.Second
+	tracker, err := NewTracker(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(tracker.Close)
-	tracker.outputGrace = 3 * time.Second
 
 	started := time.Now()
 	proc, err := tracker.Start(StartOptions{Command: []string{"sh", "-c", `sleep 20 & echo $!`}, Timeout: time.Second})
@@ -510,6 +513,11 @@ func TestOutputCopierDrainStopsAtTheLimit(t *testing.T) {
 	if dst.total < outputDrainLimit || dst.total > outputDrainLimit+len(buf) {
 		t.Fatalf("readAvailable copied %d bytes, want %d to %d", dst.total, outputDrainLimit, outputDrainLimit+len(buf))
 	}
+	// WF-26: the copier knows that the drain stopped at the limit, and
+	// detach gives that as the reason while the pipe is open.
+	if reason := c.detach(); reason != OutputDetachDrainLimit {
+		t.Fatalf("detach after a drain that stopped at the limit = %q, want %q", reason, OutputDetachDrainLimit)
+	}
 }
 
 // TestOutputCopierDetach checks the copier behind WF-23 after detach: it
@@ -528,7 +536,19 @@ func TestOutputCopierDetach(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.drain()
-	c.detach()
+	// WF-26: the pipe is open and the drain emptied it.
+	if reason := c.detach(); reason != OutputDetachGrace {
+		t.Fatalf("detach from an open pipe = %q, want %q", reason, OutputDetachGrace)
+	}
+	// detach lets go of the destination, so it can be freed while a
+	// descendant holds the pipe. The write below shows that the copier
+	// does not use it any more.
+	c.writeMu.Lock()
+	kept := c.dst
+	c.writeMu.Unlock()
+	if kept != nil {
+		t.Fatal("the copier still holds the destination after detach")
+	}
 	// More than a pipe holds: the write returns only if the copier reads.
 	wrote := make(chan error, 1)
 	go func() {
@@ -673,5 +693,335 @@ func TestOutputCopierDrainWithoutDeadline(t *testing.T) {
 	case <-c.done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the copier did not end after the write end closed")
+	}
+}
+
+// TestOutputCopierDetachAfterEndOfFile checks the copier behind WF-26: a
+// copy that reached end of file lost nothing, so detach gives no reason,
+// also when the grace had passed before the pipe closed.
+func TestOutputCopierDetachAfterEndOfFile(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst lockedBuffer
+	c := newOutputCopier(r, &dst)
+	go c.run()
+	if _, err := w.WriteString("all"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	select {
+	case <-c.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copier did not end after the write end closed")
+	}
+	c.drain()
+	if reason := c.detach(); reason != "" {
+		t.Fatalf("detach after end of file = %q, want no reason", reason)
+	}
+	if got := dst.String(); got != "all" {
+		t.Fatalf("the destination holds %q, want %q", got, "all")
+	}
+}
+
+// captureLog sends the standard logger to a buffer until the test ends.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	buf := &lockedBuffer{}
+	prev := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
+}
+
+// linesWith returns the lines of text that contain every one of parts.
+func linesWith(text string, parts ...string) []string {
+	var found []string
+	for _, line := range strings.Split(text, "\n") {
+		if !slices.ContainsFunc(parts, func(p string) bool { return !strings.Contains(line, p) }) {
+			found = append(found, line)
+		}
+	}
+	return found
+}
+
+// detachRecorder collects what TrackerConfig.OnOutputDetached gets.
+type detachRecorder struct {
+	mu      sync.Mutex
+	reasons []string
+}
+
+func (d *detachRecorder) add(reason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reasons = append(d.reasons, reason)
+}
+
+func (d *detachRecorder) get() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.reasons)
+}
+
+// TestWF26StreamLeftOpenIsLoggedAndReported checks WF-26: when the exit of a
+// process is recorded while a descendant holds its stdout and stderr, the
+// tracker has logged one line for each stream, with the process ID, the
+// stream and the reason, and has called OnOutputDetached once for each. The
+// line has neither the command line nor the output. A process whose output
+// reached end of file gives no line and no call, and a stream that reached
+// end of file gives none while the other stream of its process does.
+func TestWF26StreamLeftOpenIsLoggedAndReported(t *testing.T) {
+	logs := captureLog(t)
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	proc, err := tracker.Start(StartOptions{Command: []string{"sh", "-c", `sleep 30 & echo $!; echo wf26-in-the-output; : wf26-in-the-command`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(10 * time.Second):
+		out, _, _ := ReadSpool(proc.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatal("the exit was not recorded while the descendant held the output")
+	}
+	// Read at once: the calls and the lines come before the exit.
+	reasons, logged := got.get(), logs.String()
+	out, _, err := ReadSpool(proc.StdoutPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	killAtCleanup(t, string(out))
+	if want := []string{OutputDetachGrace, OutputDetachGrace}; !slices.Equal(reasons, want) {
+		t.Errorf("OnOutputDetached got %q when the exit was recorded, want %q", reasons, want)
+	}
+	for _, stream := range []string{"stdout", "stderr"} {
+		if lines := linesWith(logged, "process "+proc.ProcessID+":", " "+stream+" ", "reason "+OutputDetachGrace, outputExitGrace.String()); len(lines) != 1 {
+			t.Errorf("the log has %d lines for %s of %s with the reason and the grace, want 1; log:\n%s", len(lines), stream, proc.ProcessID, logged)
+		}
+	}
+	for _, secret := range []string{"wf26-in-the-output", "wf26-in-the-command", "sleep"} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the log has %q of the command or its output:\n%s", secret, logged)
+		}
+	}
+
+	whole, err := tracker.Start(StartOptions{Command: []string{"sh", "-c", `echo out; echo err >&2`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-whole.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second process did not exit")
+	}
+	if reasons := got.get(); len(reasons) != 2 {
+		t.Errorf("OnOutputDetached got %q after a process whose output reached end of file, want the 2 calls from before", reasons)
+	}
+	if lines := linesWith(logs.String(), whole.ProcessID); len(lines) != 0 {
+		t.Errorf("the log has lines for a process whose output reached end of file:\n%s", strings.Join(lines, "\n"))
+	}
+
+	// A descendant that holds stderr only: one call, and the line names
+	// stderr.
+	half, err := tracker.Start(StartOptions{Command: []string{"sh", "-c", `sleep 30 >/dev/null & echo $!`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-half.Done():
+	case <-time.After(10 * time.Second):
+		out, _, _ := ReadSpool(half.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatal("the third process did not exit")
+	}
+	reasons, logged = got.get(), logs.String()
+	if out, _, err = ReadSpool(half.StdoutPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	killAtCleanup(t, string(out))
+	if want := []string{OutputDetachGrace, OutputDetachGrace, OutputDetachGrace}; !slices.Equal(reasons, want) {
+		t.Errorf("OnOutputDetached got %q after a process whose descendant holds stderr only, want %q", reasons, want)
+	}
+	if lines := linesWith(logged, "process "+half.ProcessID+":"); len(lines) != 1 || !strings.Contains(lines[0], " stderr ") {
+		t.Errorf("the log has %q for a process whose descendant holds stderr only, want 1 line that names stderr", lines)
+	}
+}
+
+// TestWF26ReportOutputDetached checks the line and the call of WF-26 for
+// each reason. A drain that stops at its limit needs a writer that never
+// pauses, so no process gives that reason on demand:
+// TestOutputCopierDrainStopsAtTheLimit covers the copier's part.
+func TestWF26ReportOutputDetached(t *testing.T) {
+	logs := captureLog(t)
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	tracker.reportOutputDetached("proc-0a", "stderr", OutputDetachDrainLimit)
+	tracker.reportOutputDetached("proc-0b", "stdout", OutputDetachGrace)
+	if want := []string{OutputDetachDrainLimit, OutputDetachGrace}; !slices.Equal(got.get(), want) {
+		t.Errorf("OnOutputDetached got %q, want %q", got.get(), want)
+	}
+	logged := logs.String()
+	if lines := linesWith(logged, "process proc-0a:", " stderr ", "reason "+OutputDetachDrainLimit, strconv.Itoa(outputDrainLimit)+" bytes"); len(lines) != 1 {
+		t.Errorf("want 1 line for stderr of proc-0a with the reason and the limit; log:\n%s", logged)
+	}
+	if lines := linesWith(logged, "process proc-0b:", " stdout ", "reason "+OutputDetachGrace, outputExitGrace.String()); len(lines) != 1 {
+		t.Errorf("want 1 line for stdout of proc-0b with the reason and the grace; log:\n%s", logged)
+	}
+
+	// Without the callback, the tracker still logs.
+	plain, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(plain.Close)
+	plain.reportOutputDetached("proc-0c", "stdout", OutputDetachGrace)
+	if lines := linesWith(logs.String(), "process proc-0c:"); len(lines) != 1 {
+		t.Errorf("want 1 line for proc-0c from a tracker without OnOutputDetached; log:\n%s", logs.String())
+	}
+}
+
+// slowChildCommands are commands whose output a child still carries when
+// the command ends. The child waits for delay first. The bash command sends
+// its output through a process substitution. setsid forks when it leads a
+// process group, as each command of the tracker does, and its parent exits
+// at once.
+func slowChildCommands(t *testing.T, delay string) map[string][]string {
+	t.Helper()
+	commands := map[string][]string{}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		commands["SUMMARY: 1 passed\n"] = []string{bash, "-c", `exec > >(sleep ` + delay + `; cat); echo "SUMMARY: 1 passed"`}
+	}
+	if setsid, err := exec.LookPath("setsid"); err == nil {
+		commands["done\n"] = []string{setsid, "sh", "-c", `sleep ` + delay + `; echo done`}
+	}
+	if len(commands) == 0 {
+		t.Skip("neither bash nor setsid found")
+	}
+	return commands
+}
+
+// TestWF26OutputOfSlowChildIsCutAndReported checks WF-26 for a command whose
+// output a child carries for longer than the output grace: the command
+// returns with exit code 0 and without that output, and the tracker has
+// logged and reported both streams, which the child holds.
+func TestWF26OutputOfSlowChildIsCutAndReported(t *testing.T) {
+	for want, command := range slowChildCommands(t, "3") {
+		logs := captureLog(t)
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		proc, err := tracker.Start(StartOptions{Command: command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%q: the exit was not recorded", command)
+		}
+		reasons, logged := got.get(), logs.String()
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := proc.ToProto(); p.GetExitCode() != 0 || len(out) != 0 {
+			t.Errorf("%q: exit_code %d, stdout %q; want 0 and no output, because %q comes after the grace", command, p.GetExitCode(), out, want)
+		}
+		if wantReasons := []string{OutputDetachGrace, OutputDetachGrace}; !slices.Equal(reasons, wantReasons) {
+			t.Errorf("%q: OnOutputDetached got %q, want %q", command, reasons, wantReasons)
+		}
+		for _, stream := range []string{"stdout", "stderr"} {
+			if lines := linesWith(logged, "process "+proc.ProcessID+":", " "+stream+" ", "reason "+OutputDetachGrace); len(lines) != 1 {
+				t.Errorf("%q: the log has %d lines for %s, want 1; log:\n%s", command, len(lines), stream, logged)
+			}
+		}
+	}
+}
+
+// TestWF27LongerGraceKeepsOutputOfSlowChild checks WF-27: with
+// TrackerConfig.OutputExitGrace longer than the child takes, the output the
+// child carries is complete when the exit is recorded, the exit does not
+// wait for the rest of the grace, and the tracker logs and reports nothing.
+func TestWF27LongerGraceKeepsOutputOfSlowChild(t *testing.T) {
+	for want, command := range slowChildCommands(t, "0.6") {
+		logs := captureLog(t)
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OutputExitGrace = 30 * time.Second
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		started := time.Now()
+		proc, err := tracker.Start(StartOptions{Command: command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%q: the exit was not recorded 20 s after the start, so it waited for more than the child", command)
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := proc.ToProto(); p.GetExitCode() != 0 || string(out) != want {
+			t.Errorf("%q: exit_code %d, stdout %q after %v; want 0 and %q", command, p.GetExitCode(), out, time.Since(started), want)
+		}
+		if reasons := got.get(); len(reasons) != 0 {
+			t.Errorf("%q: OnOutputDetached got %q, want no call", command, reasons)
+		}
+		if lines := linesWith(logs.String(), proc.ProcessID); len(lines) != 0 {
+			t.Errorf("%q: the log has lines for the process:\n%s", command, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// TestWF27OutputExitGraceDefaultAndRange checks WF-27: a zero
+// TrackerConfig.OutputExitGrace means 250 ms, and NewTracker refuses a
+// negative one.
+func TestWF27OutputExitGraceDefaultAndRange(t *testing.T) {
+	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	if tracker.outputGrace != 250*time.Millisecond {
+		t.Errorf("the grace of a tracker with no OutputExitGrace is %v, want 250ms", tracker.outputGrace)
+	}
+
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = -time.Millisecond
+	if refused, err := NewTracker(cfg); err == nil {
+		refused.Close()
+		t.Error("NewTracker took a negative OutputExitGrace")
+	} else if !strings.Contains(err.Error(), "OutputExitGrace") {
+		t.Errorf("NewTracker with a negative OutputExitGrace: %v, want an error that names the field", err)
 	}
 }

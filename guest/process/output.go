@@ -19,17 +19,19 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 // outputExitGrace is how long reap waits, after a process exited, for its
-// output pipes to reach end of file. Without a descendant that holds them
-// that is at once. The grace is for a short-lived child that carries output
-// of the process, such as the reader of a process substitution; a
-// descendant that outlives it does not delay the exit further. It stays
-// well under reapWaitTimeout, so SignalProcess and WriteProcessInput on a
-// process that is gone still see the exit recorded within their wait.
+// output pipes to reach end of file, unless TrackerConfig.OutputExitGrace
+// sets another time. Without a descendant that holds them that is at once.
+// The grace is for a short-lived child that carries output of the process,
+// such as the reader of a process substitution; a descendant that outlives
+// it does not delay the exit further. It stays well under reapWaitTimeout,
+// so SignalProcess and WriteProcessInput on a process that is gone still
+// see the exit recorded within their wait.
 const outputExitGrace = 250 * time.Millisecond
 
 // outputDrainLimit bounds how many bytes a copier reads for one drain. A
@@ -40,6 +42,17 @@ const outputExitGrace = 250 * time.Millisecond
 // open. A process that made its pipe larger than the limit can have output
 // left in it when the drain ends: that output is dropped.
 const outputDrainLimit = 1 << 20
+
+// Why the tracker stopped the copy of an output stream that had not reached
+// end of file, as passed to TrackerConfig.OnOutputDetached. A bounded
+// vocabulary, fit for a metric label.
+const (
+	// OutputDetachGrace: the stream was still open at the end of the output
+	// grace.
+	OutputDetachGrace = "grace"
+	// OutputDetachDrainLimit: the drain stopped at outputDrainLimit.
+	OutputDetachDrainLimit = "drain_limit"
+)
 
 // outputDrainFallback bounds a drain on a pipe that takes no read deadline,
 // where the copier cannot be asked to report an empty pipe. It is the bound
@@ -65,9 +78,12 @@ type outputCopier struct {
 	done      chan struct{}
 	drainOnce sync.Once
 
+	// limited is set when a drain stopped at outputDrainLimit.
+	limited atomic.Bool
+
 	// discard is set by detach: the copier then reads and drops the output.
-	// writeMu guards it and every write to dst, so no write is in flight
-	// once detach has returned.
+	// writeMu guards discard, dst and every write to dst, so no write is in
+	// flight once detach has returned. detach also sets dst to nil.
 	writeMu sync.Mutex
 	discard bool
 }
@@ -91,10 +107,34 @@ func (c *outputCopier) write(p []byte) {
 // copier writes nothing more to the destination, and the owner can close
 // it. The copier keeps reading until the last holder closes the pipe, so
 // that holder never blocks on a full pipe or gets SIGPIPE.
-func (c *outputCopier) detach() {
+//
+// detach returns "" when the copy had ended, which is at the end of file
+// unless a read failed: the copier then wrote all that it read. Else the
+// pipe can still give output, which the copier drops, and detach returns
+// why the copy stopped before the end of file: OutputDetachDrainLimit after
+// a drain that stopped at its limit, else OutputDetachGrace. The copy can
+// end right after that with no output dropped, when the last holder closes
+// the pipe and leaves nothing in it.
+//
+// detach also lets go of the destination, so the garbage collector can
+// free it while a descendant keeps the pipe open.
+func (c *outputCopier) detach() (reason string) {
 	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.discard = true
-	c.writeMu.Unlock()
+	c.dst = nil
+	// done is read under writeMu: the copier takes writeMu for each write,
+	// so a write that comes after this one finds discard set, and a copy
+	// that has ended writes nothing more.
+	select {
+	case <-c.done:
+		return ""
+	default:
+	}
+	if c.limited.Load() {
+		return OutputDetachDrainLimit
+	}
+	return OutputDetachGrace
 }
 
 // run copies until EOF or a read error, then closes the read end.
@@ -126,8 +166,8 @@ func (c *outputCopier) run() {
 }
 
 // readAvailable copies what the pipe holds without waiting. It stops once it
-// has copied outputDrainLimit bytes, so at most one buffer more than that.
-// It reports whether it reached EOF.
+// has copied outputDrainLimit bytes, so at most one buffer more than that,
+// and then sets limited. It reports whether it reached EOF.
 func (c *outputCopier) readAvailable(buf []byte) (eof bool) {
 	rc, err := c.r.SyscallConn()
 	if err != nil {
@@ -155,6 +195,7 @@ func (c *outputCopier) readAvailable(buf []byte) (eof bool) {
 			return false
 		}
 	}
+	c.limited.Store(true)
 	return false
 }
 

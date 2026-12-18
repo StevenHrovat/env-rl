@@ -55,6 +55,10 @@ type Config struct {
 	// OnProcessExit, if set, is called once per process after it exits with
 	// its run time and exit class (process.ExitClassZero and siblings).
 	OnProcessExit func(d time.Duration, exitClass string)
+	// OnProcessOutputDetached, if set, is called once for each output
+	// stream of a process whose copy the guest stopped before the end of
+	// file, with the reason (process.OutputDetachGrace and sibling).
+	OnProcessOutputDetached func(reason string)
 }
 
 // DefaultConfig returns the default configuration with all services enabled.
@@ -106,6 +110,7 @@ func NewServer(cfg Config) (*grpc.Server, func(), error) {
 			trackerCfg.Workspace = cfg.Workspace
 		}
 		trackerCfg.OnExit = cfg.OnProcessExit
+		trackerCfg.OnOutputDetached = cfg.OnProcessOutputDetached
 		tracker, err := process.NewTracker(trackerCfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initializing process tracker: %w", err)
