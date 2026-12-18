@@ -25,9 +25,9 @@ Then: [Upgrading a live deployment](#upgrading-a-live-deployment) and [Cleanup](
 A cluster with [Agent Substrate](https://github.com/agent-substrate/substrate)
 installed, with its cluster snapshot location (`ate-setup --snapshot-location`). ate-env is built
 against and tested in CI on Substrate
-[`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0)
-([`b34fbee7`](https://github.com/agent-substrate/substrate/commit/b34fbee742906494b5eb4f1f36987176bf8770a4),
-2026-11-05, Go module `go.ate.dev/substrate`, currently tracking `release-1.0`; we do not promise
+[`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0)
+([`16a64bfc`](https://github.com/agent-substrate/substrate/commit/16a64bfcacc70d0c151d3a4be810fe87632f34a5),
+released 2026-12-15, Go module `go.ate.dev/substrate`, currently tracking `release-1.1`; we do not promise
 to always track stable Substrate versions, so cross-check each Env-RL release's notes).
 Deployed clusters running Substrate at or after
 [`48f5744c`](https://github.com/agent-substrate/substrate/commit/48f5744c) (2026-10-22) are
@@ -35,7 +35,8 @@ supported: that commit moved the Kubernetes CRDs (`WorkerPool`, `SandboxConfig`)
 `ate.dev/v1alpha1` to `ate.dev/v1` and the control-plane gRPC service from `/ateapi.Control` to
 `/substrate.ateapi.v1.Control`. When upgrading a cluster from pre-`274605f1` Substrate to `v1.0.0`,
 recreate pre-upgrade gVisor snapshots and register templates without `--snapshots-bucket` unless
-`PerTemplateSnapshotLocation` is enabled. With an older Substrate (`v0.6.0`), use ate-env from
+`PerTemplateSnapshotLocation` is enabled. When upgrading from Substrate `v1.0.x` to `v1.1.0`,
+follow the [Substrate `v1.1.0` upgrade notes](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0). With an older Substrate (`v0.6.0`), use ate-env from
 before `#163`. The WorkerPool alone chooses the sandbox
 (`spec.sandboxClasses`) and the ActorTemplate names none. Because the template no
 longer names a class, an actor booting without a snapshot can land on any pool whose labels its
@@ -138,6 +139,21 @@ is the one the workers report, whatever a request asks to cover, so two calls on
 one limit; a request whose `nodes` is above it is refused. Only the missing global viewer binding
 leaves a request's `nodes` trusted; a selector no active worker carries, or a listing the control
 plane keeps failing after the transient failures are retried, fails the call.
+
+Keep the default `-warm-max-probes-per-node` of `2` on small or busy pools. For faster pre-flight
+warming on larger pools, size `-warm-max-probes-per-node` times the `ate-env-api` replica count
+(`--api-replicas`, default `1`) against the real sandbox slots per node, leaving room for concurrent
+golden bakes (plus any other active environments and image-unpack headroom on the same nodes). Each
+`ate-env-api` replica tracks warm slots in memory and enforces the cap independently across
+concurrent `WarmImage` calls. For example, with one replica on 8 nodes with 15 sandbox slots each,
+the default of `2` caps warming at 16 probes and leaves 104 slots idle, serializing concurrent
+`WarmImage` calls; raising `-warm-max-probes-per-node` to `8` allows 64 probes in flight while
+leaving 7 slots per node for concurrent golden bakes (with two replicas, set `4` per replica for the
+same total). `ate-env manifest` does not expose `-warm-max-probes-per-node`, so add it to the
+`ate-env-api` Deployment's container arguments to change it (values of `0` or less fall back to `2`).
+The flag has no separate upper bound of its own, so you can set it above `8` to let more concurrent
+`WarmImage` calls overlap on a selector, while each single request remains capped at `8` probes per
+node (`MaxWarmProbesPerNode`) and `256` probes per round (`MaxWarmProbes`).
 
 Since Substrate v0.6.0 the atenet router serves only TLS listeners and admits
 only clients whose SPIFFE ID is on its allow-list. The manifest mounts the pod
