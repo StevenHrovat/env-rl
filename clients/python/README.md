@@ -664,7 +664,8 @@ reader of `exec > >(slow-filter)`, or the child of a command that forks and
 exits (`setsid` as the command). The guest logs each such stream with the
 process ID, and counts it in `ate_env_guest_process_output_detached_total`
 (`--enable-metrics` on the guest). Make the command wait for such a child, or
-send that output to a file.
+send that output to a file. The operator of the guest can make the wait longer
+with `--output-exit-grace` in the guest arguments of the ActorTemplate.
 
 ### Read and write files
 

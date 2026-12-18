@@ -455,7 +455,7 @@ var GuestDefinitions = []Definition{
 		Type: TypeCounter,
 		Help: "Output streams (stdout and stderr count separately) that had not reached end of file when the guest reported the exit of their process, for a process started without a PTY. " +
 			"The guest drops what is written to such a stream later, so the output of the command can lack its end. " +
-			"reason is grace (the stream was still open at the end of the output grace of 250 ms, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
+			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
 			"A stream that a descendant holds and never writes to counts too. The guest logs each one with the process id. The command is never a label.",
 		Labels: []string{"reason"},
 	},

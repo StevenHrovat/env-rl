@@ -765,8 +765,10 @@ user needs to know across them.
   stream in the new `ate_env_guest_process_output_detached_total{reason}`
   (`grace`, or `drain_limit` when the last read stopped at 1 MiB). A stream
   that a background service holds and never writes to counts too.
-  `TrackerConfig.OutputExitGrace` in `guest/process` sets the 250 ms;
-  `ate-env-guest` has no flag for it. Environments get this with a guest
+  The new `ate-env-guest` flag `--output-exit-grace` sets the 250 ms on a
+  deployed guest (`guest.Config.ProcessOutputExitGrace`, which sets
+  `TrackerConfig.OutputExitGrace` in `guest/process`); a process keeps its
+  concurrency slot during the wait. Environments get this with a guest
   image from this release; a golden snapshot keeps the guest it was baked
   with (`WF-22` to `WF-24`, `WF-26`, `WF-27`, #43).
 - `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
