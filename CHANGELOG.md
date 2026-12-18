@@ -679,6 +679,29 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
+  liveness and identity via `Client.probe` alongside `/health`. After its first
+  health wait succeeds, the workspace probes once with a 10 s deadline to keep
+  the first `uid` and first non-empty `guest_boot_id` (recorded only when no
+  `uid` is kept yet or `uid` matches the kept one). Probe failures do not fail
+  start, and the first later probe records identity. Both `model_copy()` and
+  `model_copy(deep=True)` keep those values, and `resume()` keeps them without
+  probing again. `AteEnvWorkspace.alive` checks TLS settings first and raises
+  `ValueError` on invalid `proxy_url` or `api_url` TLS settings. Calling it on
+  the shared loop thread raises `RuntimeError`. It probes with a 5 s deadline
+  and answers `False` without calling `/health` on `CRASHED`, `DELETING`,
+  `NotFound`, `GUEST_PROBE_UNREACHABLE`, identity mismatch, client errors, or
+  `TimeoutError`. On `Unimplemented`, it falls back to `/health` alone.
+  Otherwise it returns `/health`, waking a suspended workspace, for up to 10 s
+  total. Ambiguous HTTP error checks on `workspace.client` probe with
+  `Client.probe` within `min(STATE_READ_TIMEOUT, req_read)` (or
+  `STATE_READ_TIMEOUT` when no read timeout is set). `CRASHED`, `DELETING`, and
+  `NotFound` keep `SandboxStartError` and `SandboxUnavailableError` precedence.
+  Identity mismatch or a dead guest behind a `RUNNING` actor raises
+  `SandboxLostError` (`reason` `"replaced"`, `"restarted"`, or `"unreachable"`)
+  and caches that lost state on the transport. On `Unimplemented`, the check
+  falls back to `GetEnvironment` within the remaining `OH-17` budget
+  (`docs/plans/openhands/acceptance-criteria.md`, `OH-28` to `OH-31`, Ref #140).
 - `clients/python`: guest calls on a Substrate `SandboxHandle` /
   `SubstrateEnvClientRuntime` (`exec`, `exec_async`, `write_file`,
   `write_file_async`, `read_file_bytes`, `read_file_bytes_async`, and
@@ -717,11 +740,9 @@ user needs to know across them.
   (port 53), default `SandboxConfig` versions move to `gvisor-default` `v9` and
   `microvm` `v3` (suspended actors on `v2`/`v6`/`v7` resume without memory,
   keeping files), and `gs://` `storage_location` bucket-plus-path length is
-  capped at 338 characters. Known limitation: when an actor is larger than every
-  eligible worker, Substrate `v1.1.0` returns `the actor is larger than every
-  eligible worker` instead of `no worker has room for the actor`;
-  `routerNoCapacity` does not match that new string yet, so the call waits for
-  the wake budget and omits the `ate-env-start-failure: no-capacity` trailer.
+  capped at 338 characters. When an actor is larger than every eligible worker,
+  Substrate `v1.1.0` returns `the actor is larger than every eligible worker`
+  instead of `no worker has room for the actor`.
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
@@ -1925,6 +1946,14 @@ user needs to know across them.
   `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.
   Before, it got the error of the failed call
   (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
+- `ate-env-api`: a guest call to an environment that is larger than every
+  eligible worker now counts as no-capacity. Substrate `v1.1.0` answers `the
+  actor is larger than every eligible worker` for it, and `ate-env-api` matched
+  only `no worker has room for the actor`. With `-wake-no-capacity-grace`, the
+  call now fails after the grace with `ResourceExhausted` and the
+  `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
+  `-wake-budget` and had no trailer. Without the grace the call still waits the
+  wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
