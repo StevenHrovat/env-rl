@@ -122,10 +122,14 @@ class ProcessServiceServicer:
 
     def StreamProcessOutput(self, request, context):
         """StreamProcessOutput streams stdout and stderr from a process. Once the
-        process has exited and all output has been delivered, the stream ends
-        with a final exit message carrying the finished Process. Following with
-        no interest in output (offsets past the end of the spool) is the way to
-        wait for a process to exit.
+        process has exited and the output the guest spooled has been delivered,
+        the stream ends with a final exit message carrying the finished Process.
+        The guest spools the output until it records the exit. It waits only a
+        short time (250 ms by default for a process without a PTY) for a
+        descendant that still holds the stdout or stderr of the process, and it
+        drops what that descendant writes later. Following with no interest in
+        output (offsets past the end of the spool) is the way to wait for a
+        process to exit.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
