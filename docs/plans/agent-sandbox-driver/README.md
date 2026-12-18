@@ -415,6 +415,11 @@ The fleet calls the hook where it calls the label and time-to-live hooks, when
 PR 1a also changes how the two functions return:
 
 - The first return, for a fleet with no labels and no time to live, gets the policy condition.
+- `_ensure_server_features_async()` has a second return, in its retry loop, when no label check and
+  no time-to-live check is pending (`not check_labels_now and not check_ttl_now`). It gets the
+  policy condition too. Without it, an `AsyncSandboxFleet` with labels or a time to live that are
+  already checked returns there, and a task with a policy that `add_tasks` loads after `preflight()`
+  does not reach the hook. `_ensure_server_features()` of `SandboxFleet` has no such return.
 - The egress check is not part of the combined path. For a driver with `verify_server_features` or
   `check_server_features`, the functions make one call for labels and time to live together.
   `_server_feature_preflight_checks()` returns from that path. The egress check runs on that path
