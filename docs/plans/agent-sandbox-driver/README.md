@@ -2,7 +2,7 @@
 
 Status: plan, 2026-12-17, checked against `main` at `3fef899f` and Agent Sandbox at `ebff9e3b`.
 Nothing here is on `main`. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md)
-(`AD-1` to `AD-47`), all open.
+(`AD-1` to `AD-48`), all open.
 
 ## Goal
 
@@ -224,7 +224,13 @@ name comes from a hash of the run ID and the template name.
   none raises an error, and the driver does not change it. The step never changes the `replicas` of
   a pool that exists.
 - The driver records each key that it has ensured. Later calls with the key make no API request for
-  the step. Concurrent first calls for one key create each object one time.
+  the step, until `reap(run_id)`. Concurrent first calls for one key create each object one time.
+- `reap(run_id)` clears the records, before it deletes an object. The next `warm_pool`,
+  `resize_pool` with more than zero replicas, or `acquire` thus runs the step again and creates the
+  template and the pool again. Both fleets support a `setup()` or a `run()` after `teardown()`, and
+  `teardown()` calls `reap`. The records are in the memory of the driver instance, thus only a
+  `reap` through that instance clears them. A name that `ensure_template` returned before the reap
+  names a deleted template, and a call with it raises the missing-template error.
 - `ensure_template(env)` uses `env.image` as `rootfs_image` and `default-template` as `template_id`.
   A later call with the returned name and no `rootfs_image` uses the same template and pool.
 
@@ -242,7 +248,9 @@ an object, and the reap of one run cannot delete the objects of a different run.
   with the same `FleetConfig.run_id`. Processes with one run ID are one run and share its objects,
   as on Substrate. A reap from one of them deletes the objects of all of them.
 - `reap(run_id)` selects by the run label. It deletes the claims, the pools and the derived
-  templates of the run. It does not delete a template that the driver did not create.
+  templates of the run. It does not delete a template that the driver did not create. The driver
+  keeps its run ID after a reap and clears its first-use records (see
+  [Templates and pools on first use](#templates-and-pools-on-first-use)).
 - `resize_pool`, `unwarm_pool`, `pool_size` and `ensure_template` carry no run ID. They use the run
   ID of the driver. With none, a step that must create an object raises before it writes, and
   `unwarm_pool` and `pool_size` find no pool. This is the case of `SandboxFleet.set_pool_replicas`
