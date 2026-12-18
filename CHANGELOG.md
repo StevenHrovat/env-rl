@@ -1956,6 +1956,11 @@ user needs to know across them.
   `terminationGracePeriodSeconds` below about 25 s can be killed before the
   drain ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40 to AE-43,
   #250).
+- `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
+  longer reopens the stream when a server failure such as `PermissionDenied`
+  arrives as the output window ends. It returns the failure from that attempt,
+  as the Python client does. A resumable failure there, such as `Unavailable`,
+  now counts against the reopen budget and `ate_env.output_resumes` (#245).
 - `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
   float such as `10**400`, now raises `ValueError` before any RPC. This covers
   `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
