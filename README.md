@@ -249,7 +249,7 @@ listener. [docs/api.md](./docs/api.md) describes each RPC.
 
 | Service | Definition | RPCs |
 |---|---|---|
-| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. |
+| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `ProbeEnvironment`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. |
 | `ProcessService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `StartProcess`, `GetProcess`, `StreamProcessOutput`, `WriteProcessInput`, `SignalProcess`, `ResizeProcess`. |
 | `FileSystemService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `ReadFile`, `WriteFile`. |
 
@@ -320,6 +320,8 @@ The [`bench`](./cmd/benchmarking/bench) harness runs the scenarios in
 report, spans and scrapes as one HTML page.
 [`internal/benchmarking/DESIGN.md`](./internal/benchmarking/DESIGN.md) specifies the benchmark
 system; [`benchmarking/README.md`](./benchmarking/README.md) lists the scripts and tools.
+For the full 1M-scale multi-turn RL cluster setup and run procedure, see
+[`benchmarking/swebench/REPRODUCING_1M.md`](./benchmarking/swebench/REPRODUCING_1M.md).
 
 ## Development
 
