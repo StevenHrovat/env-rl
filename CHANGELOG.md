@@ -2017,6 +2017,13 @@ user needs to know across them.
   `terminationGracePeriodSeconds` below about 25 s can be killed before the
   drain ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40 to AE-43,
   #250).
+- `ate-env-api`: `ProbeEnvironment` now returns `RUNNING` and
+  `GUEST_PROBE_UNREACHABLE` when a probe try returns `Canceled` at or after
+  `ProbeRunningBudget` expiry while the caller context is live. Before, a try
+  that returned `Canceled` at the exact budget deadline before Go's context
+  timer set `tryCtx.Err()` returned `Canceled` instead, unlike budget-capped
+  re-reads (`docs/plans/ate-env-api/acceptance-criteria.md`, `AE-26`, `AE-32`,
+  #267, Ref #140).
 - `clients/python`: fixed two two-loop TTL renewal cancellation races and
   closed-loop pending-call cleanup in `SubstrateBackendDriver` and
   `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
@@ -2082,6 +2089,14 @@ user needs to know across them.
   `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
   `-wake-budget` and had no trailer. Without the grace the call still waits the
   wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
+- `CreateEnvironment`, `EnsureImageTemplate` and `WarmImage` with a
+  `rootfs_image` now rebake, at once, a derived template whose golden snapshot
+  failed when the request names the same digest from another repository
+  (compared without tag or digest). The derived name keeps only the digest, so a
+  create that named a reachable registry used to wait out the 10-minute backoff
+  on a template that failed on an unreachable one. Within one replica, each
+  failing repository triggers an immediate rebake at most once per 10-minute
+  backoff, and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
