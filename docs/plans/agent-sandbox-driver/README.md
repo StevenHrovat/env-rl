@@ -326,7 +326,8 @@ the pod has the labels.
 - `check_time_to_live()` returns. It makes no write.
 - `configure_time_to_live(time_to_live_s)` stores the value. Each claim that the driver creates
   afterward has `lifecycle.shutdownTime` at that time from now, and `lifecycle.shutdownPolicy`
-  `Delete`. A thread of the driver moves `shutdownTime` forward while the fleet holds the instance.
+  `Delete`. A thread of the driver moves `shutdownTime` forward while the fleet holds the instance
+  (see [Renewal of the time to live](#renewal-of-the-time-to-live)).
 - The upstream default policy is `Retain`, which keeps an expired claim. The driver sets `Delete`,
   thus an expired claim goes away with its sandbox and its pod.
 - Only a claim has a time to live. A `SandboxWarmPool` and a `SandboxTemplate` have no expiry field
@@ -341,9 +342,62 @@ To verify in the Kind job with the pinned release (PR 4), before these are facts
 - A claim with a label key outside the allowlist fails with a message that `acquire` can report.
 - A claim past its `shutdownTime` with the policy `Delete` is deleted with its sandbox and its pod,
   with no call from the client.
+- What the controller does with a renewal that arrives after the `shutdownTime` and before the
+  delete.
 
 When the pinned release does not apply the labels to a running pod, the option changes to a pod
 patch by the driver after `acquire` (see [Open decisions](#open-decisions)).
+
+### Renewal of the time to live
+
+The renewal has the schedule of the Substrate driver
+([`backend/_ttl.py`](../../../clients/python/src/ate_env_rl/backend/_ttl.py)). The requests go to
+the Kubernetes API server and not to `ate-env-api`.
+
+- **One write per claim.** A renewal is one merge `PATCH` of the claim's `lifecycle.shutdownTime` to
+  the time to live from now. The Kubernetes API has no write for more than one object, thus the
+  driver does not batch renewals.
+- **Only held claims.** The driver renews a claim from its create in `acquire` to the start of
+  `release`. A warm replica has no claim and no renewal. Thus `n`, the number of renewed claims, is
+  at most the number of instances that the fleet holds, which `FleetConfig.max_concurrent` bounds.
+- **Schedule.** Each claim is due one third of the time to live after its last renewal that
+  succeeded. One thread of the driver holds the queue, ordered by the earliest `shutdownTime`. The
+  first due time of a claim has a random offset, thus the claims of one warm call do not come due
+  together.
+- **Bounded concurrency.** At most `renewal_concurrency` requests are in flight, an argument of
+  `AgentSandboxDriver` with the default 16 of the Substrate driver. The connection pool of the
+  renewal client has that size. Each request has a timeout of the smaller of 10 s and one third of
+  the time to live.
+- **Rate.** The driver sends `3 * n / ttl` writes per second. This is the estimate of
+  `_warn_ttl_capacity` in the fleet. With the minimum time to live of 90 s, 1,000 held claims are 33
+  writes per second and 10,000 are 333.
+- **Bound.** With `c` requests in flight and a request time of `L`, the driver completes `c / L`
+  renewals per second. The renewals keep their schedule while `3 * n / ttl` is not more than
+  `c / L`, thus while `n` is not more than `c * ttl / (3 * L)`. As arithmetic, not as a measurement:
+  16 requests in flight, 50 ms per request and 90 s give 9,600 claims.
+
+A renewal that is late:
+
+- A claim expires one time to live after its last renewal that succeeded. Thus two due times in
+  sequence can pass with no success before the claim is at risk.
+- A renewal that fails, a `429` from the API server included, tries again after a backoff of at most
+  5 s. The claims with the earliest `shutdownTime` go first.
+- When a claim has no success two thirds of the time to live after its last one, the driver logs a
+  warning and records the event `ttl_late_renewal`, as the Substrate driver does. The renewal
+  continues.
+- When a claim has no success for the full time to live, the claim controller deletes the claim, its
+  sandbox and its pod, also while a command runs. The driver does not prevent this and does not
+  create the claim again.
+- The next renewal of that claim gets not found. The driver stops the renewal of the claim and
+  records the event `ttl_lost`. A command that runs loses its stream, and the pod read gives
+  `SandboxLostError` with the reason `deleted` (see [Pod identity](#pod-identity)). `is_alive()`
+  returns false. The task fails as a lost sandbox, not as an exit code.
+- The driver computes `shutdownTime` from the clock of the client. A client clock that is behind the
+  clock of the controller makes each claim expire that much earlier.
+
+The ceiling on the cluster side is in [Risks](#risks). The warning of `_warn_ttl_capacity` fires
+above 25 writes per second and its text names `ate-env-api`. That number is for the store of
+`ate-env-api` and is not a limit of this path. The plan does not change the warning.
 
 ### Cleanup when the client dies
 
@@ -596,7 +650,7 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 | 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source.                                                                    |
 | 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, and what the rule `integration-shape` of `hack/verify/layers.py` needs: a member of the `uv` workspace in the root `pyproject.toml` and a row in `integrations/README.md`. |
 | 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                                                                                         |
-| 4   | Time to live, labels, `verify_teardown`, and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                                                                                            |
+| 4   | Time to live and its renewal (`AD-50`, `AD-51`), labels, `verify_teardown`, and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                                                         |
 | 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                                                                                              |
 | 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                                                                                     |
 | 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                                                                                            |
@@ -607,6 +661,14 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   defaults or fields. The Kind job pins a release, and a bump is its own pull request.
 - **Pod exec at scale.** Each exec is a websocket through the API server. Measure before a large
   run. A held-open session per sandbox is the known mitigation.
+- **Time-to-live renewal at scale.** The driver sends `3 * n / ttl` writes per second to the
+  Kubernetes API server for `n` held claims, and each write starts one reconcile in the claim
+  controller. With the minimum time to live of 90 s, 10,000 held claims are 333 writes per second.
+  The driver keeps its schedule up to `c * ttl / (3 * L)` claims (see
+  [Renewal of the time to live](#renewal-of-the-time-to-live)). The limit of the API server and of
+  the controller is not measured. A renewal that stays late for one time to live lets the controller
+  delete a sandbox in use. Measure before a large run. The mitigation is a longer time to live: 900
+  s with 10,000 claims are 33 writes per second.
 - **Commands after a lost stream.** A lost exec stream does not end the command. The deadline in the
   sandbox ends it at `timeout_s`. A `stream_process` call has no deadline, thus its process can run
   until the release deletes the pod.
