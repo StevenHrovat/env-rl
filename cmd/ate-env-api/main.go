@@ -593,7 +593,8 @@ const shutdownDrainTimeout = 20 * time.Second
 //
 // A request that is still open after drainTimeout gets its connection closed
 // (AE-41), which a gRPC client reports as Unavailable. The metrics server
-// shuts down next, inside the same deadline. net/http does not track a
+// shuts down next, inside the same deadline, and a scrape that is still open
+// at the deadline gets its connection closed too. net/http does not track a
 // hijacked connection, such as a WebSocket through the port proxy: it stays
 // open during the wait and ends when the process exits.
 //
@@ -630,7 +631,10 @@ func serveAndDrain(ctx context.Context, srv *http.Server, ln net.Listener, metri
 	}
 	if metricsSrv != nil {
 		if err := metricsSrv.Shutdown(sctx); err != nil {
-			log.Printf("shutting down: metrics server: %v", err)
+			log.Printf("shutting down: metrics server: closing the connections that are still open: %v", err)
+			if err := metricsSrv.Close(); err != nil {
+				log.Printf("shutting down: metrics server: %v", err)
+			}
 		}
 	}
 	if err := <-served; !errors.Is(err, http.ErrServerClosed) {

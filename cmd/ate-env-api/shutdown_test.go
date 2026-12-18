@@ -347,19 +347,22 @@ func TestAE41ShutdownClosesCallsThatOutliveTheDrain(t *testing.T) {
 
 // TestAE41MetricsServerStopsWithinTheDrain checks the metrics clause of
 // AE-41 on serveAndDrain with the server of serveMetrics: a scrape that does
-// not end gets the drain timeout and no more, and the metrics server has
-// stopped when serveAndDrain returns.
+// not end gets the drain timeout and no more. When serveAndDrain returns, the
+// metrics server has stopped and the connection of the scrape is closed, so
+// the context of its handler has ended.
 func TestAE41MetricsServerStopsWithinTheDrain(t *testing.T) {
 	const drainTimeout = 100 * time.Millisecond
 	scraping := make(chan struct{})
+	scrapeCanceled := make(chan struct{})
 	metricsSrv, metricsErr, err := serveMetrics("127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(scraping)
 		<-r.Context().Done()
+		close(scrapeCanceled)
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Close ends the scrape, which the shutdown leaves open.
+	// For a test that fails before the shutdown ends.
 	t.Cleanup(func() { _ = metricsSrv.Close() })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -395,6 +398,9 @@ func TestAE41MetricsServerStopsWithinTheDrain(t *testing.T) {
 	case <-time.After(shutdownTestWait):
 		t.Error("the metrics server still serves after serveAndDrain returned")
 	}
+	// The client of the scrape still waits for the response, so only a
+	// closed connection ends the context of the handler.
+	receive(t, scrapeCanceled, "the context of the scrape's handler to end")
 }
 
 // TestAE42ServeFailureIsReturned checks AE-42 on serveAndDrain: when the
