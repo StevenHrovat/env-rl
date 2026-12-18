@@ -53,11 +53,13 @@ see [Backend label](#backend-label)). The plan has no other core change.
   with a policy.
 - The strategies are `none`, `naive`, `sliding` and `pipelined`. None of them calls suspend or fork.
   The fleet reaches suspend only through `recycle`, which calls `release(recycle=True)`.
-- `run(strategy="none")` calls no `setup()` and no `preflight()`. `run()` calls
-  `_ensure_server_features()` before the first task, and each acquire and each warm call does too.
-  That function calls the label and time-to-live hooks of the driver. `preflight_report()` calls
-  them through `_server_feature_preflight_checks()`. Both functions return early when neither
-  feature is on.
+- `run(strategy="none")` calls no `setup()` and no `preflight()`. `_ensure_server_features()` calls
+  the label and time-to-live hooks of the driver. `preflight()`, each acquire, and each warm call
+  with more than zero replicas call that function. `SandboxFleet.run()` calls it only with a loaded
+  task, and only with `strategy="none"` or `FleetConfig.preflight`. Its other strategies call
+  `setup()` or `preflight()`. `AsyncSandboxFleet.run()` calls it only with a loaded task.
+  `preflight_report()` calls the hooks through `_server_feature_preflight_checks()`. Both functions
+  return early when neither feature is on.
 - `warm_pool` and `acquire` receive the run ID. `resize_pool`, `unwarm_pool` and `pool_size` do not.
 - `SandboxHandle` calls only a `RuntimeGuestHook`
   ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
@@ -405,17 +407,34 @@ The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
 The fleet calls the hook where it calls the label and time-to-live hooks, when
 `FleetConfig.egress_policy` is set or a loaded task has a policy:
 
-| Function of both fleets                                                          | Paths that it covers                                                                               | Result with this driver                                                                                             |
-| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `_ensure_server_features()`, `_ensure_server_features_async()`                   | `preflight()`, `setup()`, each warm call, each acquire, and `run()` with each strategy, `none` too | `PreflightError` with the message of the hook, as for the label and time-to-live hooks. No object exists.           |
-| `_server_feature_preflight_checks()`, `_server_feature_preflight_checks_async()` | `preflight_report()`                                                                               | A check with the name `egress_policy` and the status `failed`. `strict=True` raises `PreflightError` that names it. |
+| Function of both fleets                                                          | Paths that it covers                                                                                                                                | Result with this driver                                                                                             |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `_ensure_server_features()`, `_ensure_server_features_async()`                   | `preflight()`, `setup()`, each warm call with more than zero replicas, each acquire, and `run()` with a loaded task, with each strategy, `none` too | `PreflightError` with the message of the hook, as for the label and time-to-live hooks. No object exists.           |
+| `_server_feature_preflight_checks()`, `_server_feature_preflight_checks_async()` | `preflight_report()`                                                                                                                                | A check with the name `egress_policy` and the status `failed`. `strict=True` raises `PreflightError` that names it. |
 
 PR 1a also adds the policy condition to the early return of the two functions.
 
-A fleet with `strategy="none"` thus fails in `run()` before the first acquire, with no call of
-`preflight()` by the caller. A task with a policy that `add_tasks` loads after preflight fails at
-the next acquire or warm call, in `_ensure_server_features()`, before the call reaches the driver.
-The driver check stays as the guard for a direct driver call and for a fleet without PR 1a.
+A fleet with `strategy="none"` and a loaded task thus fails in `run()` before the first acquire,
+with no call of `preflight()` by the caller. A task with a policy that `add_tasks` loads after
+preflight fails at the next acquire or warm call, in `_ensure_server_features()`, before the call
+reaches the driver. The driver check stays as the guard for a direct driver call and for a fleet
+without PR 1a.
+
+PR 1a does not change the conditions on which the fleet calls `_ensure_server_features()`. They are
+those of the label and time-to-live hooks. Thus these paths do not reach the fleet check:
+
+- **`run()` with no loaded task.** `AsyncSandboxFleet.run()` skips the function with each strategy.
+  `SandboxFleet.run()` skips it with `none`; its other strategies call `preflight()` and raise
+  `PreflightError`. A run that skips the function makes no warm call and no acquire, creates no
+  object and returns an empty list.
+- **Calls with zero replicas, `unwarm_image` and `pool_size`.** `warm_images(..., replicas=0)` makes
+  no driver call. `set_pool_replicas(image, 0)` calls the driver. `unwarm_image` and `pool_size`
+  call it for an image that the fleet has a template for. With a policy, the driver check refuses
+  each of these calls (`AD-32`).
+
+No path thus creates an object for a policy. The alternative is a check of
+`FleetConfig.egress_policy` in each `run()`, also with no task (see
+[Open decisions](#open-decisions)).
 
 No strategy check is necessary, because no value of `FleetConfig.strategy` needs suspend or fork.
 `release(recycle=True)` is refused (`AD-9`).
@@ -578,5 +597,8 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   cluster.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21` and `AD-31` drop.
+- A `run()` with no loaded task and an egress policy returns an empty list (this plan), or raises
+  `PreflightError`. The second needs a check in `run()` of both fleets that is not on the path of
+  the label and time-to-live hooks.
 - PR 1b (this plan), or no label change. Without PR 1b the run report and the fleet's metrics name
   the backend `substrate`, and `AD-41` drops.
