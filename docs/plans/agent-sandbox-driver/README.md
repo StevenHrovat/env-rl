@@ -316,6 +316,57 @@ To verify in the Kind job with the pinned release (PR 4), before these are facts
 When the pinned release does not apply the labels to a running pod, the option changes to a pod
 patch by the driver after `acquire` (see [Open decisions](#open-decisions)).
 
+### Cleanup when the client dies
+
+A client that dies runs no teardown. Its claims, its pools and its derived templates stay in the
+cluster, with the pods of the claims and the warm replicas of the pools. No server deletes them (see
+[What a client-side driver trades](#what-a-client-side-driver-trades)). The plan has four means of
+cleanup. None of them needs the memory of the dead client.
+
+1. **The run label.** Each object has `ate-env.dev/run-id`. With `label_environments=True` each
+   claim also has `ate-env.dev/owner`. A caller that sets `FleetConfig.owner` thus names its team or
+   its job on each claim.
+2. **A reap from any machine.** `AgentSandboxDriver(namespace=...).reap(run_id)` selects the objects
+   by the run label and reads no local state. A new process with Kubernetes credentials for the
+   namespace can run it, and `verify_teardown(run_id)` reports what is left. A job that starts again
+   with the same `FleetConfig.run_id` gets the same result from `fleet.teardown()`.
+3. **The time to live of a claim.** With `FleetConfig.time_to_live_s`, the renewals stop when the
+   client dies. The claim controller then deletes each claim, with its sandbox and its pod, at the
+   `shutdownTime` of the claim. That is no later than one time to live after the last renewal.
+   Without a time to live a claim does not expire. Set a time to live for each run on this driver.
+4. **An administrator, without the client.** The cluster administrator lists and deletes by label
+   with `kubectl`. The commands need the `list` and `delete` rights on the three resources.
+
+```bash
+# The objects of all runs, in all namespaces, with the run, the owner and the age.
+kubectl get sandboxclaims,sandboxwarmpools,sandboxtemplates --all-namespaces \
+  -l ate-env.dev/run-id -L ate-env.dev/run-id,ate-env.dev/owner
+
+# The objects of one run.
+kubectl -n <namespace> delete sandboxclaims,sandboxwarmpools,sandboxtemplates \
+  -l ate-env.dev/run-id=<run ID>
+```
+
+The controllers of Agent Sandbox delete the sandboxes and the pods of a deleted claim or pool. The
+page of the package gives these commands.
+
+What stays open:
+
+- **Pools and templates do not expire.** A `SandboxWarmPool` has no expiry field (see
+  [Labels and time to live](#labels-and-time-to-live)). The pool of a dead run keeps its warm
+  replicas, and their nodes, until a reap or an administrator deletes it. This is the largest cost
+  of a dead client.
+- **The objects do not say that the client is alive.** With a time to live, a claim whose
+  `shutdownTime` moves forward has a live client. A pool has no such sign. An old
+  `creationTimestamp` is not proof of a dead run.
+- **No scheduled sweep.** The plan has no job in the cluster that deletes old runs. The alternative
+  is in [Open decisions](#open-decisions).
+
+To verify in the Kind job with the pinned release (PR 4), before these are facts:
+
+- After the delete command, no claim, pool, derived template, sandbox or pod of the run is left.
+- After a client that the test kills, each claim of the run is gone at its `shutdownTime`.
+
 ### Preflight
 
 The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
@@ -465,7 +516,7 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 | 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source. |
 | 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry.                                                                                            |
 | 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                      |
-| 4   | Time to live, labels, `verify_teardown`.                                                                                                                                                                                                                  |
+| 4   | Time to live, labels, `verify_teardown`, and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                         |
 | 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                           |
 | 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                  |
 | 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                         |
@@ -486,6 +537,8 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - **Two drivers, one contract.** Timeouts, exit codes, file limits and lost-sandbox errors must be
   the same on both drivers. The contract suite of PR 1 is the guard.
 - **Credentials at the client.** This is a different trust model from a token for `ate-env-api`.
+- **A client that dies.** Its pools keep their warm replicas until a reap or an administrator
+  deletes them (see [Cleanup when the client dies](#cleanup-when-the-client-dies)).
 - **Cold start.** An image with no warm replica is a cold pod start. Warm pools cover fixed image
   sets.
 
@@ -501,6 +554,10 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - Pod labels through the claim's `additionalPodMetadata`, opt-in (this plan), or a pod patch by the
   driver after `acquire`. The patch needs no allowlist entry in the controller and takes each label
   key. It needs the `patch` right on `pods` for the caller.
+- No scheduled sweep (this plan), or a heartbeat and a sweep job. The driver writes a heartbeat time
+  on each pool while the client runs. A documented `CronJob` deletes the objects of a run whose
+  heartbeat is old. This closes the gap of the pools of a dead client, and adds a component in the
+  cluster.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
   carries it, and `AD-21` and `AD-31` drop.
 - PR 1b (this plan), or no label change. Without PR 1b the run report and the fleet's metrics name
