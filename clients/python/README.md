@@ -190,6 +190,33 @@ with neither argument raises `ValueError`. An explicit argument wins over both
 variables. Pass `auth_token=""` (or `SecretStr("")`) to send no token even when
 either variable is set.
 
+`FleetConfig(auth_token_file=...)`, `SubstrateBackendDriver(..., auth_token_file=...)`,
+and all six reap, orphan-reap, and verify helpers (`reap_by_label`,
+`reap_by_label_async`, `reap_orphans`, `reap_orphans_async`, `verify_by_label`,
+`verify_by_label_async`) expose the same `auth_token_file` option with the same
+`CA-15` precedence and atomic-replace reload rules. `FleetConfig` normalizes
+`os.PathLike[str]` values via `os.fspath` without doing filesystem I/O at
+construction so configs serialize cleanly across processes. `SubstrateBackendDriver`
+validates and reads an explicit `auth_token_file` eagerly at construction when
+`client` is omitted, and forwards it to both main and TTL-renewal clients. The
+async reap and verify helpers reject `auth_token` or `auth_token_file` when
+combined with an existing `Client`.
+
+Integrations and custom callers can share the same resolver directly through
+`resolve_auth_token_source(*, auth_token=None, auth_token_file=None)` and
+`AuthTokenSource` (exported from `ate_env_rl` and `ate_env_rl.client`):
+
+```python
+from ate_env_rl import AuthTokenSource, resolve_auth_token_source
+
+source: AuthTokenSource | None = resolve_auth_token_source(auth_token_file="/var/run/secrets/token")
+if source is not None:
+    token = source()  # reloads on atomic replace; source.path is the str path (or None if static)
+```
+
+`AuthTokenSource` is thread-safe for file-backed reloads, redacts static and
+cached tokens in `repr` and `str`, and returns `self` from `copy.deepcopy`.
+
 An `https://` URL uses TLS with the system roots, and `host:port` or an
 `http://` URL is plaintext, as in the Go client and the CLI. For an
 `https://` URL, three variables, also read by the `ate-env` CLI, change the
@@ -1155,6 +1182,55 @@ raised: `report.ok`, `report.failed`, and `report.check(name)` read it, and
 checks. `preflight()`, which `setup()` and `run()` call, runs the connectivity
 check and any configured server feature checks, raising on failure. The observer
 records the call as the phase `preflight_report`.
+
+For loaded digest-pinned derived images, `preflight_report()` appends disk
+headroom checks (`disk:<domain>` or `disk`) after `placement` and server feature
+checks, and optional pull-permission probes (`pull:<scope>`) last:
+
+- **Disk headroom (`node_disk_budget_bytes`, `image_sizes`, `unpack_factor`,
+  `disk_headroom_fraction`):** Reuses the single `ListPlacementDomains` call to
+  sum estimated unpacked image bytes per matched placement domain. Compressed
+  bytes per derived image come from `image_sizes[image]` first, then from the
+  maximum positive integer in `Task.metadata["image_bytes_compressed"]` across
+  loaded tasks without `Task.template`. Unpacked bytes are
+  `math.ceil(compressed * unpack_factor)`. `unpack_factor` defaults to `2.5`
+  (use `3.0` for heavier datasets such as R2E-Gym). Images without a known size
+  are never treated as zero: a domain whose known bytes fit reports `skipped`
+  with the unknown count, while a domain whose known bytes already exceed its
+  usable budget reports `failed`. When the server populates
+  `PlacementDomain.node_cache_bytes` (positive usable unpacked image-cache bytes
+  per node, already excluding `atelet` watermarks), it takes precedence over
+  `node_disk_budget_bytes` with `disk_headroom_fraction` defaulting to `0.0`.
+  Otherwise `node_disk_budget_bytes` (a single `int` or per-domain mapping
+  keyed by `<worker_namespace>/<name>` or `<name>`) supplies the raw budget with
+  `disk_headroom_fraction` defaulting to `0.20` (matching `atelet`'s 80%
+  image-cache low watermark, or pass any value in `[0.0, 1.0)`). When neither the
+  server nor `node_disk_budget_bytes` provides a budget, the domain check is
+  `skipped`.
+- **Pull permission (`check_pull=True`):** Opt-in (`False` by default so default
+  `preflight_report()` stays read-only). When enabled, sends at most one
+  `CheckImagePull` RPC per unique repository scope (`<host>/<project>/<repo>`
+  for `*.pkg.dev` Artifact Registry repositories with at least three non-empty
+  path segments, normalized registry host otherwise) and worker selector, capped
+  at 4 in flight with a 210 s per-call timeout (so a report with `N` probes can
+  take up to `ceil(N / 4) * 210 s` when the server does not answer). Each probe
+  tests one representative image under
+  `atelet`'s credential provider using an ephemeral disabled-golden template
+  without starting a golden snapshot bake. Because `atelet` caches unpacked
+  layers by digest, a node that already holds that digest skips the registry and
+  reports `ok` (noted in the check's `detail`). After the probe, the server
+  deletes the ephemeral actor and template. Any resource cleanup could not
+  delete is appended to `detail` (`undeleted_actor` / `undeleted_template`).
+  Older servers without `CheckImagePull` report `skipped`.
+
+```python
+report = fleet.preflight_report(
+    strict=True,
+    check_pull=True,
+    node_disk_budget_bytes=192 * 1024**3,
+    unpack_factor=3.0,  # e.g. for R2E-Gym
+)
+```
 
 `FleetConfig(preflight=True)` warms those pools before the run: `run()` puts
 every loaded task's digest-pinned image on every node of the pools its creates
