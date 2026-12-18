@@ -44,6 +44,11 @@ see [Backend label](#backend-label)). The plan has no other core change.
   with a policy.
 - The strategies are `none`, `naive`, `sliding` and `pipelined`. None of them calls suspend or fork.
   The fleet reaches suspend only through `recycle`, which calls `release(recycle=True)`.
+- `run(strategy="none")` calls no `setup()` and no `preflight()`. `run()` calls
+  `_ensure_server_features()` before the first task, and each acquire and each warm call does too.
+  That function calls the label and time-to-live hooks of the driver. `preflight_report()` calls
+  them through `_server_feature_preflight_checks()`. Both functions return early when neither
+  feature is on.
 - `warm_pool` and `acquire` receive the run ID. `resize_pool`, `unwarm_pool` and `pool_size` do not.
 - `SandboxHandle` calls only a `RuntimeGuestHook`
   ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
@@ -218,15 +223,31 @@ The driver cannot see the `FleetConfig` or the tasks at `preflight()` (see
 [What exists](#what-exists)). Two checks cover the features that the driver does not support:
 
 - **In the driver, no core change.** Each call that carries `egress_policy` (`warm_pool`,
-  `resize_pool`, `unwarm_pool`, `pool_size`, `acquire`) raises an error that names the feature. The
-  check runs before the first-use step, thus the call creates no object. Objects of earlier calls
-  for pools without a policy can exist. A reap removes them.
-- **At preflight, one core change (PR 1a).** `BackendDriver` gets one optional method,
+  `resize_pool`, `unwarm_pool`, `pool_size`, `acquire`) raises `SandboxProtocolError` with a message
+  that names the feature. It does not raise `NotImplementedError`, because the fleet reads that
+  error from `resize_pool` as "the driver cannot resize" and then calls `warm_pool`. The check runs
+  before the first-use step, thus the call creates no object. Objects of earlier calls for pools
+  without a policy can exist. A reap removes them.
+- **In the fleet, one core change (PR 1a).** `BackendDriver` gets one optional method,
   `check_egress_policy()`. The default returns, thus the Substrate and mock drivers do not change.
-  `SandboxFleet.preflight()` and `AsyncSandboxFleet.preflight()` call it when
-  `FleetConfig.egress_policy` is set or a loaded task has a policy. `AgentSandboxDriver` raises from
-  it, before any object exists. A task with a policy that `add_tasks` loads after preflight fails at
-  the driver check.
+  `AgentSandboxDriver.check_egress_policy()` raises `NotImplementedError` with a message that names
+  the feature, as the base hooks `check_labels` and `check_time_to_live` do. It makes no API
+  request.
+
+The fleet calls the hook where it calls the label and time-to-live hooks, when
+`FleetConfig.egress_policy` is set or a loaded task has a policy:
+
+| Function of both fleets                                                          | Paths that it covers                                                                               | Result with this driver                                                                                             |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `_ensure_server_features()`, `_ensure_server_features_async()`                   | `preflight()`, `setup()`, each warm call, each acquire, and `run()` with each strategy, `none` too | `PreflightError` with the message of the hook, as for the label and time-to-live hooks. No object exists.           |
+| `_server_feature_preflight_checks()`, `_server_feature_preflight_checks_async()` | `preflight_report()`                                                                               | A check with the name `egress_policy` and the status `failed`. `strict=True` raises `PreflightError` that names it. |
+
+PR 1a also adds the policy condition to the early return of the two functions.
+
+A fleet with `strategy="none"` thus fails in `run()` before the first acquire, with no call of
+`preflight()` by the caller. A task with a policy that `add_tasks` loads after preflight fails at
+the next acquire or warm call, in `_ensure_server_features()`, before the call reaches the driver.
+The driver check stays as the guard for a direct driver call and for a fleet without PR 1a.
 
 No strategy check is necessary, because no value of `FleetConfig.strategy` needs suspend or fork.
 `release(recycle=True)` is refused (`AD-9`).
