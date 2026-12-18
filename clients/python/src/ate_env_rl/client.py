@@ -184,6 +184,14 @@ def _grpc_timeout(timeout: float | timedelta | None) -> float | None:
                 "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
                 " not a number that a float cannot hold"
             ) from None
+        if seconds == 0 and timeout < 0:
+            # A negative number too small for a float becomes -0.0, and
+            # -0.0 < 0 is false. The value is not printed: it can have
+            # thousands of digits.
+            raise ValueError(
+                "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
+                " not a negative number that a float rounds to zero"
+            )
     else:
         raise TypeError(
             f"ate_env_rl: timeout takes seconds or a timedelta, not {type(timeout).__name__}"

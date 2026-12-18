@@ -1940,7 +1940,9 @@ user needs to know across them.
   `timeout` to them. Before, grpc did not send a call with an infinite
   `timeout`. It failed the call with `DEADLINE_EXCEEDED`, so
   `lost_sandbox_error` returned `None` with no probe. `10**400` raised
-  `OverflowError`. The `ValueError` message now starts with
+  `OverflowError`. A negative number that a float rounds to `-0.0`, such as
+  `Fraction(-1, 10**400)`, now raises `ValueError` too. Before, it was
+  accepted as a `timeout` of zero. The `ValueError` message now starts with
   `ate_env_rl: timeout must be a finite number of seconds, zero or more`. A
   caller that forwards an infinite budget to these calls, such as Harbor with
   `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.

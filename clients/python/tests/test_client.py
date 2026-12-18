@@ -761,16 +761,38 @@ def test_eg46_grpc_timeout_accepted_values():
         10**400,
         -(10**400),
         Fraction(10**400),
+        10**5000,
+        -(10**5000),
         -1,
         -0.5,
+        Fraction(-1, 10**400),
+        Fraction(-1, 10**5000),
         timedelta(seconds=-1),
     ],
-    ids=["inf", "-inf", "nan", "10**400", "-10**400", "Fraction(10**400)", "-1", "-0.5", "-1s"],
+    ids=[
+        "inf",
+        "-inf",
+        "nan",
+        "10**400",
+        "-10**400",
+        "Fraction(10**400)",
+        "10**5000",
+        "-10**5000",
+        "-1",
+        "-0.5",
+        "Fraction(-1, 10**400)",
+        "Fraction(-1, 10**5000)",
+        "-1s",
+    ],
 )
 def test_eg46_grpc_timeout_rejected_values(bad):
     """EG-46: a negative, NaN or infinite timeout, or a number too large for a
-    float, is ValueError with the message of the other timeout errors."""
-    with pytest.raises(ValueError, match="^ate_env_rl: timeout must be "):
+    float, is ValueError with the message of the other timeout errors. A
+    negative number that a float rounds to -0.0 is refused too. The message
+    is short: it does not print a number of hundreds of digits (10**400), or
+    one above the 4300-digit limit of int to str (10**5000)."""
+    message = "^ate_env_rl: timeout must be a finite number of seconds, zero or more, not .{1,60}$"
+    with pytest.raises(ValueError, match=message):
         _grpc_timeout(bad)
 
 
