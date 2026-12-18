@@ -1,7 +1,8 @@
 # agent-sandbox driver for the fleet SDK
 
-Status: plan, 2026-12-16. Nothing here is on `main`. The criteria are in
-[acceptance-criteria.md](./acceptance-criteria.md) (`AD-`), all open.
+Status: plan, 2026-12-17, checked against `main` at `3fef899f` and Agent Sandbox at `ebff9e3b`.
+Nothing here is on `main`. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md)
+(`AD-1` to `AD-47`), all open.
 
 ## Goal
 
@@ -60,8 +61,10 @@ see [Backend label](#backend-label)). The plan has no other core change.
 - `warm_pool` and `acquire` receive the run ID. `resize_pool`, `unwarm_pool` and `pool_size` do not.
 - `SandboxHandle` calls only a `RuntimeGuestHook`
   ([`runtime/base.py`](../../../clients/python/src/ate_env_rl/runtime/base.py)): `exec`,
-  `stream_process`, `write_file`, `read_file_bytes`. The driver returns the hook from
-  `build_runtime`.
+  `write_file`, `read_file_bytes`, `initialize`, `is_alive`, `close`, the egress methods
+  (`set_egress_policy`, `get_egress_policy`, `check_egress`) and the `*_async` variants. The handle
+  does not call `stream_process`. That method is abstract in the hook, and a caller reaches it
+  through `handle.runtime`. The driver returns the hook from `build_runtime`.
 - `ate_env_rl` imports only the standard library, `grpcio` and `protobuf` at module level
   (`hack/verify/layers.py`). A package with other dependencies is its own distribution under
   `integrations/`.
@@ -209,8 +212,9 @@ The key of the step is `(run ID, template_id, rootfs_image, sandbox type)`:
   object with that name is necessary.
 - **Without `rootfs_image`.** `template_id` is the name of a `SandboxTemplate` that exists in the
   namespace. This is the path of `FleetConfig.image_templates`, of `Task.template`, and of a name
-  that `ensure_template` returned. The driver does not create, change or delete that template. A
-  missing template raises an error that names it.
+  that `ensure_template` returned. The driver does not create or change that template. A reap
+  deletes it only when it is a derived template of the run, which has the run label. A missing
+  template raises an error that names it.
 
 In both cases the driver creates one `SandboxWarmPool` with zero replicas for the template. The pool
 name comes from a hash of the run ID and the template name.
