@@ -447,7 +447,7 @@ No path thus creates an object for a policy. The alternative is a check of
 No strategy check is necessary, because no value of `FleetConfig.strategy` needs suspend or fork.
 `release(recycle=True)` is refused (`AD-9`).
 
-Without PR 1a the driver check still holds, and `AD-21` does not.
+Without PR 1a the driver check still holds (`AD-32`), and `AD-21`, `AD-31` and `AD-42` do not.
 
 ### Backend label
 
@@ -553,18 +553,18 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 
 ## Pull requests
 
-| #   | Content                                                                                                                                                                                                                                                   |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0   | This plan and the criteria.                                                                                                                                                                                                                               |
-| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                                                  |
-| 1a  | Core: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the calls from both fleets (see [Preflight](#preflight)). Its own pull request, a prerequisite of `AD-21` only.                                                 |
-| 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source. |
-| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, layer entry.                                                                                            |
-| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                      |
-| 4   | Time to live, labels, `verify_teardown`, and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                         |
-| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                           |
-| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                  |
-| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                         |
+| #   | Content                                                                                                                                                                                                                                                                                                                      |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | This plan and the criteria.                                                                                                                                                                                                                                                                                                  |
+| 1   | A contract test suite for `BackendDriver` and `RuntimeGuestHook` in `clients/python/tests`, run against the mock driver.                                                                                                                                                                                                     |
+| 1a  | Core: the optional `BackendDriver.check_egress_policy()` with a default that returns, and the calls from both fleets (see [Preflight](#preflight)). Its own pull request, a prerequisite of `AD-21`, `AD-31` and `AD-42` only.                                                                                               |
+| 1b  | Core: a driver passed with `driver=` keeps its `backend_name` as the backend label of the fleet (see [Backend label](#backend-label)). Its own pull request, a prerequisite of `AD-41` only. PR 1a and PR 1b are the only changes to `ate_env_rl` source.                                                                    |
+| 2   | `integrations/agent-sandbox`: `resources`, the driver, `PodExecRuntime` with the Linux command form, unit tests on a fake Kubernetes API, CI job, and what the rule `integration-shape` of `hack/verify/layers.py` needs: a member of the `uv` workspace in the root `pyproject.toml` and a row in `integrations/README.md`. |
+| 3   | A Kind job with a pinned Agent Sandbox release: acquire, exec, files, release, reap.                                                                                                                                                                                                                                         |
+| 4   | Time to live, labels, `verify_teardown`, and the cleanup without the client (`AD-45` to `AD-47`).                                                                                                                                                                                                                            |
+| 5   | Linux type presets and pages: arm64, Kata and Firecracker, GPU.                                                                                                                                                                                                                                                              |
+| 6   | Android: preset, readiness, `adb` command form, example.                                                                                                                                                                                                                                                                     |
+| 7   | Windows containers: preset, command form, file transfer, example.                                                                                                                                                                                                                                                            |
 
 ## Risks
 
@@ -604,7 +604,7 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
   heartbeat is old. This closes the gap of the pools of a dead client, and adds a component in the
   cluster.
 - PR 1a (this plan), or no core change. Without PR 1a a policy fails at the first driver call that
-  carries it, and `AD-21` and `AD-31` drop.
+  carries it, and `AD-21`, `AD-31` and `AD-42` drop.
 - A `run()` with no loaded task and an egress policy returns an empty list (this plan), or raises
   `PreflightError`. The second needs a check in `run()` of both fleets that is not on the path of
   the label and time-to-live hooks.
