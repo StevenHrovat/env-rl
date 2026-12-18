@@ -423,9 +423,46 @@ func TestAE42ServeFailureIsReturned(t *testing.T) {
 	}
 }
 
+// TestAE43ASignalDuringTheShutdownIsNotLost checks AE-43 on shutdownContext:
+// the first signal ends the context, and the next signal reaches the function
+// that ends the process in main, also when it comes before the first signal
+// is handled, and when the shutdown started with no signal.
+func TestAE43ASignalDuringTheShutdownIsNotLost(t *testing.T) {
+	t.Run("two signals at once", func(t *testing.T) {
+		// Both signals are in the channel before shutdownContext reads it.
+		sigs := make(chan os.Signal, 2)
+		sigs <- syscall.SIGTERM
+		sigs <- os.Interrupt
+		again := make(chan os.Signal, 1)
+		ctx, stop := shutdownContext(sigs, func(sig os.Signal) { again <- sig })
+		defer stop()
+		receive(t, ctx.Done(), "the first signal to end the context")
+		if sig := receive(t, again, "the second signal"); sig != os.Interrupt {
+			t.Errorf("the signal during the shutdown = %v, want the interrupt", sig)
+		}
+	})
+	t.Run("a signal after stop", func(t *testing.T) {
+		// main calls stop when the metrics server fails.
+		sigs := make(chan os.Signal, 2)
+		again := make(chan os.Signal, 1)
+		ctx, stop := shutdownContext(sigs, func(sig os.Signal) { again <- sig })
+		select {
+		case <-ctx.Done():
+			t.Fatal("the context ended with no signal and no stop")
+		default:
+		}
+		stop()
+		receive(t, ctx.Done(), "stop to end the context")
+		sigs <- syscall.SIGTERM
+		if sig := receive(t, again, "the signal after stop"); sig != syscall.SIGTERM {
+			t.Errorf("the signal during the shutdown = %v, want SIGTERM", sig)
+		}
+	})
+}
+
 // TestAE43SecondSignalEndsTheDrain checks AE-43 through main in a child
-// process: while main drains a call that does not end, a second SIGTERM ends
-// the process at once, and the process dies by that signal.
+// process: while main drains a call that does not end, one more SIGTERM ends
+// the process at once, with exit status 143.
 func TestAE43SecondSignalEndsTheDrain(t *testing.T) {
 	if runAsMain() {
 		return
@@ -437,31 +474,17 @@ func TestAE43SecondSignalEndsTheDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitGoAway(t, h.conn)
-
-	// main restores the default action of the signals in a goroutine of its
-	// own, so a signal that comes before that is still caught. The test
-	// repeats the signal until the process is gone.
-	again := time.NewTicker(10 * time.Millisecond)
-	defer again.Stop()
-	giveUp := time.After(shutdownTestWait)
-	for exited := false; !exited; {
-		select {
-		case <-p.exited:
-			exited = true
-		case <-again.C:
-			if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				t.Fatal(err)
-			}
-		case <-giveUp:
-			t.Fatalf("main still runs %s after more signals during the drain; output:\n%s", shutdownTestWait, p.logs())
-		}
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.exited:
+	case <-time.After(shutdownTestWait):
+		t.Fatalf("main still runs %s after a second SIGTERM during the drain; output:\n%s", shutdownTestWait, p.logs())
 	}
 	var exit *exec.ExitError
-	if err := p.cmd.Wait(); !errors.As(err, &exit) {
-		t.Fatalf("main exited with %v, want the end by SIGTERM; output:\n%s", err, p.logs())
-	}
-	if ws, ok := exit.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
-		t.Fatalf("main exited with %v, want the end by SIGTERM; output:\n%s", exit, p.logs())
+	if err := p.cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 128+int(syscall.SIGTERM) {
+		t.Fatalf("main exited with %v, want exit status 143; output:\n%s", err, p.logs())
 	}
 	if err := receive(t, h.calls, "the call to end"); status.Code(err) != codes.Unavailable {
 		t.Errorf("the call that the second signal cut = %v, want Unavailable", err)

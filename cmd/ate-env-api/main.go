@@ -525,12 +525,13 @@ func main() {
 
 	srv := newHTTPServer(*listen, handler, *maxStreams, listenerTLS)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// The first signal starts the shutdown, and a signal during the shutdown
+	// ends the process at once (AE-43). The channel has room for both, so a
+	// second signal that comes right after the first is not lost.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownContext(sigs, exitOnSignal)
 	defer stop()
-	// The first signal starts the shutdown. stop then gives the signals
-	// their default action again, so a second signal during the drain ends
-	// the process at once (AE-43).
-	context.AfterFunc(ctx, stop)
 
 	// The store starts before the listener, thus no request sees a server
 	// whose store is not ready.
@@ -569,6 +570,46 @@ func main() {
 	if err := serveErr.Load(); err != nil {
 		exitErr = *err
 	}
+}
+
+// shutdownContext returns a context that ends at the first signal on sigs or
+// when stop is called, whichever comes first. Each of them starts the
+// shutdown of main. The next signal on sigs after that goes to again, which
+// in main ends the process (AE-43).
+//
+// main does not use signal.NotifyContext with a stop after the first signal
+// for this: the stop runs in a goroutine of its own, and a second signal that
+// comes before it is caught and dropped.
+func shutdownContext(sigs <-chan os.Signal, again func(os.Signal)) (ctx context.Context, stop context.CancelFunc) {
+	ctx, stop = context.WithCancel(context.Background())
+	go func() {
+		select {
+		case sig := <-sigs:
+			if ctx.Err() != nil {
+				// stop came first, so this signal is during the shutdown.
+				again(sig)
+				return
+			}
+			stop()
+		case <-ctx.Done():
+		}
+		again(<-sigs)
+	}()
+	return ctx, stop
+}
+
+// exitOnSignal ends the process at once, with no drain and no cleanup. The
+// exit status is 128 plus the signal number, as a shell reports a process
+// that a signal ended: 143 for SIGTERM and 130 for an interrupt. The status
+// is the same when ate-env-api is PID 1 of its container, as it is in its
+// pod, where the kernel does not apply the default action of a signal.
+func exitOnSignal(sig os.Signal) {
+	log.Printf("shutting down: got %v during the shutdown, exiting at once", sig)
+	status := 1
+	if n, ok := sig.(syscall.Signal); ok {
+		status = 128 + int(n)
+	}
+	os.Exit(status)
 }
 
 // shutdownDrainTimeout is how long ate-env-api waits for the requests in

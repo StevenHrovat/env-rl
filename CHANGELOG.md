@@ -1936,7 +1936,8 @@ user needs to know across them.
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections
   that are still open, and a gRPC call that is cut there ends with
-  `Unavailable`. A second signal during the wait ends the process at once.
+  `Unavailable`. A second signal during the wait ends the process at once,
+  with exit status 143 for `SIGTERM` and 130 for an interrupt.
   Before, every gRPC call in flight failed at once, for example on each
   rollout of the Deployment. A call that had no response headers yet got
   `Unknown` (`unexpected HTTP status code received from server: 200 (OK);
