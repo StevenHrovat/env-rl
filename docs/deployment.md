@@ -500,6 +500,17 @@ The result is the same with the golden snapshot enabled and disabled. With `root
   the same.
 - `ate-env fork` suspends its source, so the source boots again too, and each copy starts with the
   files of the root filesystem and no process.
+- The liveness check of the clients reads the boot as a lost sandbox. `ate-env-guest` picks a new
+  guest boot ID each time it starts, and `Env.is_alive()` (Python) and `Env.IsAlive` (Go) answer
+  false when the guest boot ID differs from the first one that the `Env` object recorded (`AE-29` in
+  [docs/plans/ate-env-api/acceptance-criteria.md](./plans/ate-env-api/acceptance-criteria.md)). An
+  `Env` that probed the environment while it ran answers true while the environment is suspended,
+  and false from the first probe after the wake on. `lost_sandbox_error` then returns a
+  `SandboxLostError` with the reason `restarted`, and the Python fleet, which uses the same check,
+  deletes the sandbox on recycle instead of pooling it. Do not use these calls to decide if a
+  `rootfs` environment is usable after a suspend. A new `Env` object for the same ID records the
+  new guest boot ID. A guest image from before the guest boot ID sends none, and the check does not
+  see the boot. This comes from the client code and its unit tests, not from a cluster run.
 - `--mode local` suspends were not tested.
 
 A template that `ate-env-api` derives for a `--rootfs-image` gets both settings from its base when

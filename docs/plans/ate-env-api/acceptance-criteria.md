@@ -406,8 +406,19 @@ volume, so the flag refuses it (`TS-3`). On GKE at Substrate `a66c590e7`, a susp
 environment from such a template fails with `no durable-dir volumes found` and leaves the actor
 `CRASHED`, and with the golden snapshot enabled the template reports an error.
 
-Not covered: `SUSPEND_MODE_LOCAL` on a `rootfs` template, and how a liveness check that compares a
-guest boot ID (`AE-27` to `AE-29`, #140) reads the boot after each suspend.
+The liveness check of #208 reads the boot of a `rootfs` environment as a lost sandbox. The guest
+picks a new guest boot ID each time it starts (`AE-27`), and `Env.is_alive` and `Env.IsAlive` answer
+false when the guest boot ID differs from the one the `Env` keeps (`AE-29`). An `Env` that recorded
+a guest boot ID before the suspend thus answers false from the first probe after the wake on, and
+`lost_sandbox_error` returns `SandboxLostError` with the reason `restarted` (`AE-33`). While the
+environment is suspended the answer is true (`AE-24`). These criteria do not change the liveness
+check; `docs/deployment.md`, the flag help and the changelog state the limit. The statement comes
+from the client code and from `TestAE29IsAlive` in `clients/go` and `test_ae29_is_alive_identity` in
+`clients/python/tests/test_liveness.py`, which change the guest boot ID under one `uid`. It was not
+run on a cluster.
+
+Not covered: `SUSPEND_MODE_LOCAL` on a `rootfs` template, and a liveness check that accepts the boot
+of a `rootfs` environment.
 
 ### Criteria
 

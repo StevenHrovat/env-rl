@@ -13,8 +13,13 @@ user needs to know across them.
   them. With `rootfs`, an environment boots again on the first call after a
   suspend, with the files of its root filesystem and without its processes or
   the files in `/tmp`; a fork does the same to its source and its copies. Use
-  it for a workload that cannot take a memory checkpoint. Without the flags
-  the template is unchanged (#216).
+  it for a workload that cannot take a memory checkpoint. With `rootfs`, each
+  such boot gives the guest a new guest boot ID, so `Env.is_alive` (Python) and
+  `Env.IsAlive` (Go) on an `Env` that probed the environment before the suspend
+  answer false after the wake, `lost_sandbox_error` returns `SandboxLostError`
+  with the reason `restarted`, and the Python fleet deletes the sandbox on
+  recycle. The liveness check is unchanged: do not use it across a suspend of a
+  `rootfs` environment. Without the flags the template is unchanged (#216).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
