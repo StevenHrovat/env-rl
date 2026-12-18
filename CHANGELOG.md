@@ -7,6 +7,64 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: `SandboxFleet.preflight_report()` and
+  `AsyncSandboxFleet.preflight_report()` add opt-in worker pull-permission
+  probes (`check_pull=True`, one representative image per unique repository
+  scope and worker selector, capped at 4 in flight) and node image-cache disk
+  headroom checks (`node_disk_budget_bytes`, `image_sizes` and
+  `Task.metadata["image_bytes_compressed"]`, `unpack_factor=2.5`,
+  `disk_headroom_fraction`, and `PlacementDomain.node_cache_bytes` when
+  reported by the server). Disk headroom checks are not opt-in: with default
+  arguments, reports for loaded digest-pinned derived images now include a
+  `disk` or `disk:<domain>` check (`skipped` when no budget or server capacity
+  is available), which callers comparing the full `PreflightReport.checks` list
+  will observe. `MockBackendDriver` gains `fail_pull=False` for pull-check
+  simulation (#286, issue #230).
+- `EnvironmentService.CheckImagePull` RPC, Go client (`Client.CheckImagePull`),
+  and Python client (`Client.check_image_pull`, `PullCheckStatus`,
+  `PullCheckResult`) to verify worker-node registry pull access for a
+  digest-pinned `rootfs_image` via a bounded ephemeral probe without starting a
+  golden snapshot bake or leaving derived templates behind; and
+  `PlacementDomain.node_cache_bytes` across the proto, Go/Python clients,
+  `ImagePlacement.from_dict`, and `ate-env placement-domains` (both the JSON
+  integer field and a `CACHE` table column) (#285, issue #230).
+- `integrations/openhands`: add `AteEnvWorkspace.api_token_file` and
+  `ClusterConfig.auth_token_file` backed by `ate_env_rl.resolve_auth_token_source`,
+  with `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` fallback
+  (opt out with `api_token=""` or `ClusterConfig(auth_token=SecretStr(""))`) and
+  `CA-14` conflict checks against `SUBSTRATE_ENV_TLS_CLIENT_CERT`. HTTP requests
+  (via a per-request `httpx` hook, `proxy_headers()`, `_wait_for_health`, and
+  `alive`), shared gRPC clients (keyed by `(api_url, api_token, api_token_file,
+  SUBSTRATE_ENV_TLS_*)`), and `renew_ws_capability()` / `resume()` reload
+  atomically replaced token files without recreating the workspace or clients.
+  Fleet handle adapters forward `auth_token_file` and `auth_token=""` and drop
+  both handle auth defaults when callers pass either `api_token` or
+  `api_token_file`, and `FleetConfig.to_ate_env()` preserves file-backed auth
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-37 to OH-42; Ref #226).
+- `integrations/uni-agent`: route `AteEnvSandbox` with the default
+  `auth_token_env="SUBSTRATE_ENV_AUTH_TOKEN"` through
+  `ate_env_rl.resolve_auth_token_source()` so `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
+  works and reloads on atomic replace across `_client_for` (keyed by
+  `(endpoint, token or "", token_file)`) and the detached Ray
+  `_SandboxCoordinator` actor (receiving plain-`str` keyword-only `token_file`),
+  while keeping custom `auth_token_env` values isolated from both default
+  variables (`docs/plans/uni-agent/acceptance-criteria.md`, UA-16 to UA-18;
+  Ref #226).
+- `clients/python`: export `resolve_auth_token_source` and `AuthTokenSource`
+  from `ate_env_rl` and `ate_env_rl.client` to back `Client` and downstream
+  integrations with one bearer-token and token-file resolution path (thread-safe
+  atomic-replace reload, redacted `repr`/`str`, and `deepcopy` returning `self`),
+  and add `auth_token_file` support to `FleetConfig` (validated and normalized
+  to `str` without disk I/O), `SandboxFleet` / `AsyncSandboxFleet`,
+  `SubstrateBackendDriver` (eager validation when `client` is omitted), and all
+  six sync and async `reap_by_label`, `reap_orphans`, and `verify_by_label`
+  helpers (`docs/plans/caller-auth/acceptance-criteria.md`, CA-52 to CA-55;
+  Ref #226).
+- `examples/gpu-rl-eval`: two-episode GPU RL evaluation loops that run the
+  unmodified RSI-bench `tasks/improve-pdhg` and MLE-bench images through
+  `ate_env_rl` on a single-GPU `gvisor` `WorkerPool`, with a script that
+  registers `ROOTFS` `ActorTemplate`s. It needs a Substrate build with the
+  `ActorGPUs` preview gate (#272).
 - `ate-env manifest` takes `--wake-no-capacity-grace` and renders
   `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
   an environment that no worker has room for fails after the grace with
@@ -687,6 +745,9 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
+  now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
+  errors instead of retrying until the probe timeout (#285).
 - OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
   liveness and identity via `Client.probe` alongside `/health`. After its first
   health wait succeeds, the workspace probes once with a 10 s deadline to keep
@@ -1956,11 +2017,32 @@ user needs to know across them.
   `terminationGracePeriodSeconds` below about 25 s can be killed before the
   drain ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40 to AE-43,
   #250).
+- `clients/python`: fixed two two-loop TTL renewal cancellation races and
+  closed-loop pending-call cleanup in `SubstrateBackendDriver` and
+  `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
+  `resize_pool_async` while awaiting `restore_after_failed_delete_async` now
+  restores TTL renewal on the controller loop. Cancelling `acquire_async` while
+  awaiting `report_warm_claim_not_found_async` now removes the expired actor
+  from `_owned_actors` and the renewal set and records the pooled loss once.
+  `recover_if_loop_closed` now resolves stale `_pending_calls` and
+  `_pending_teardown_futs` for the abandoned injected loop, removes those
+  teardown targets from `_entries`, and records their teardown generations in
+  both the non-empty and empty-entries paths
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
+  Ref #132).
 - `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
   longer reopens the stream when a server failure such as `PermissionDenied`
   arrives as the output window ends. It returns the failure from that attempt,
   as the Python client does. A resumable failure there, such as `Unavailable`,
   now counts against the reopen budget and `ate_env.output_resumes` (#245).
+- `ate-env-guest`: a `StreamProcessOutput` stream of an exited process that the
+  pruner forgets before the stream reads all its output now fails with
+  `NotFound` and the message `process "<id>" not found`, as a new stream after
+  the prune does. Before, the stream read the removed spool as its end and sent
+  the `exit` message with the rest of the output missing. The Go and Python
+  clients report it as a lost process (`ProcessLostError`). A stream that has
+  already read all the output still ends with the `exit` message
+  (docs/plans/resumable-exec/acceptance-criteria.md, RS-48, issue #244).
 - `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
   float such as `10**400`, now raises `ValueError` before any RPC. This covers
   `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
