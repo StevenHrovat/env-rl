@@ -186,23 +186,28 @@ Three parts:
 
 ### Objects
 
-| Fleet call                 | Objects                                                                                                                                                                           |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `warm_pool`, `resize_pool` | The first-use step (below), then the pool's `replicas`.                                                                                                                           |
-| `unwarm_pool`              | Zero `replicas` on a pool that exists. It creates nothing.                                                                                                                        |
-| `pool_size`                | The pool's ready count, or 0 with no pool. It creates nothing.                                                                                                                    |
-| `acquire`                  | The first-use step, then one `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID. |
-| `ensure_template`          | The first-use step for the image of the `EnvironmentSpec`. It returns the template name.                                                                                          |
-| `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                     |
-| `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label and in its name hash. A reap deletes the run's claims, pools and templates, and no object of a different run.            |
-| time to live               | The claim's `lifecycle.shutdownTime` with the shutdown policy `Delete`, renewed by the driver (see [Labels and time to live](#labels-and-time-to-live)).                          |
-| labels                     | The run label on each object. The owner label and the custom labels on each claim. Pod labels are optional.                                                                       |
+| Fleet call                 | Objects                                                                                                                                                                             |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `warm_pool`, `resize_pool` | The first-use step (below), then the pool's `replicas`. `resize_pool` with zero replicas runs no first-use step. It sets zero `replicas` on a pool that exists and creates nothing. |
+| `unwarm_pool`              | Zero `replicas` on a pool that exists. It creates nothing.                                                                                                                          |
+| `pool_size`                | The pool's ready count, or 0 with no pool. It creates nothing.                                                                                                                      |
+| `acquire`                  | The first-use step, then one `SandboxClaim` on the pool. An empty pool gives a cold start. The driver waits for the claim's sandbox and for a ready pod, and records the pod UID.   |
+| `ensure_template`          | The first-use step for the image of the `EnvironmentSpec`. It returns the template name.                                                                                            |
+| `release`                  | Deletes the claim. `recycle=True` is refused.                                                                                                                                       |
+| `reap`, `verify_teardown`  | Each object the driver creates has the run ID as a label and in its name hash. A reap deletes the run's claims, pools and templates, and no object of a different run.              |
+| time to live               | The claim's `lifecycle.shutdownTime` with the shutdown policy `Delete`, renewed by the driver (see [Labels and time to live](#labels-and-time-to-live)).                            |
+| labels                     | The run label on each object. The owner label and the custom labels on each claim. Pod labels are optional.                                                                         |
 
 ### Templates and pools on first use
 
 The fleet never calls `ensure_template` (see [What exists](#what-exists)). Thus the driver must not
 depend on it. `warm_pool`, `resize_pool` with more than zero replicas, and `acquire` run one
 first-use step before their own work. `ensure_template` runs the same step and nothing else.
+
+`resize_pool` with zero replicas runs no first-use step. `SandboxFleet.set_pool_replicas(image, 0)`
+makes this call, and not `unwarm_pool`, when the driver has `resize_pool`. The call sets zero
+`replicas` on a pool that exists. With no pool, or with no run ID in the driver, it returns and
+creates nothing, as `unwarm_pool` does.
 
 The key of the step is `(run ID, template_id, rootfs_image, sandbox type)`:
 
@@ -252,9 +257,10 @@ an object, and the reap of one run cannot delete the objects of a different run.
   keeps its run ID after a reap and clears its first-use records (see
   [Templates and pools on first use](#templates-and-pools-on-first-use)).
 - `resize_pool`, `unwarm_pool`, `pool_size` and `ensure_template` carry no run ID. They use the run
-  ID of the driver. With none, a step that must create an object raises before it writes, and
-  `unwarm_pool` and `pool_size` find no pool. This is the case of `SandboxFleet.set_pool_replicas`
-  on a new image before any other call.
+  ID of the driver. With none, a step that must create an object raises before it writes. This is
+  the case of `SandboxFleet.set_pool_replicas` with more than zero replicas on a new image before
+  any other call. `resize_pool` with zero replicas, `unwarm_pool` and `pool_size` find no pool and
+  create nothing.
 
 Pools are not shared between runs. A run does not get the warm replicas of an earlier run, and each
 run pays its own pool fill. The alternative is a pool that outlives a run, with a reap that deletes
