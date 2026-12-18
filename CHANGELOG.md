@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest` takes `--wake-no-capacity-grace` and renders
+  `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
+  an environment that no worker has room for fails after the grace with
+  `ResourceExhausted` and `ate-env-start-failure: no-capacity`. Before, the
+  operator had to add the flag to the Deployment by hand. Use it on a pool
+  where a full pool is a normal state, for example one actor per worker.
+  Without the flag, or with `0`, the manifest is unchanged and the server
+  waits the whole wake budget (#217).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
@@ -1963,6 +1971,21 @@ user needs to know across them.
   caller that forwards an infinite budget to these calls, such as Harbor with
   `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.
   Before, it got the error of the failed call
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
+- `clients/python`: a finite `timeout` above 100 years (3,153,600,000 s), as
+  seconds or as a `timedelta` such as `timedelta.max`, now raises `ValueError`
+  before any RPC in the same calls. A `timeout` of exactly 100 years is
+  accepted. Before, grpc did not send a call when `time.time() + timeout`
+  reached 11 April 2262, about 235 years from 2026. It failed the call with
+  `DEADLINE_EXCEEDED`, so `lost_sandbox_error` returned `None` with no probe.
+  A `timeout` between 100 years and that limit worked before and is now
+  refused. For no deadline, pass `None`. Code that forwards a budget above 100
+  years to these calls fails in a new way. `reap_by_label` and `reap_orphans`
+  (`deadline_s`), Harbor `set_network_policy` (`network_policy_timeout_sec`)
+  and the E2B `update_network` (`request_timeout`) raise the `ValueError`.
+  `ate-env-fleet reap --deadline-s` exits 2 with its text. Without a
+  `deadline_s`, a `delete_timeout_s` above 100 years reports each delete as
+  failed with its text. The fleet feature check wraps it in `PreflightError`
   (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
 - `ate-env-api`: a guest call to an environment that is larger than every
   eligible worker now counts as no-capacity. Substrate `v1.1.0` answers `the
