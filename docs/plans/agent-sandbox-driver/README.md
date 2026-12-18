@@ -257,7 +257,8 @@ an object, and the reap of one run cannot delete the objects of a different run.
 - `reap(run_id)` selects by the run label. It deletes the claims, the pools and the derived
   templates of the run. It does not delete a template that the driver did not create. The driver
   keeps its run ID after a reap and clears its first-use records (see
-  [Templates and pools on first use](#templates-and-pools-on-first-use)).
+  [Templates and pools on first use](#templates-and-pools-on-first-use)). How it lists and deletes
+  is in [Reap of a large run](#reap-of-a-large-run).
 - `resize_pool`, `unwarm_pool`, `pool_size` and `ensure_template` carry no run ID. They use the run
   ID of the driver. With none, a step that must create an object raises before it writes. This is
   the case of `SandboxFleet.set_pool_replicas` with more than zero replicas on a new image before
@@ -267,6 +268,38 @@ an object, and the reap of one run cannot delete the objects of a different run.
 Pools are not shared between runs. A run does not get the warm replicas of an earlier run, and each
 run pays its own pool fill. The alternative is a pool that outlives a run, with a reap that deletes
 claims only (see [Open decisions](#open-decisions)).
+
+### Reap of a large run
+
+A run has one derived template and one pool for each image, plus its claims. A run with tens of
+thousands of images thus has tens of thousands of objects of each kind. `reap(run_id)` and
+`verify_teardown(run_id)` must stay inside the request limits for such a run:
+
+- **Paginated lists.** Each list has the label selector of the run, a `limit` (500 by default) and
+  the `continue` token of the page before. Neither call makes a list without a limit. When the API
+  server reports that the token expired (`410`), the list of that kind starts again.
+- **One page at a time.** `reap` deletes the objects of a page before it reads the next page. It
+  does not hold the objects of the run in memory.
+- **Bounded concurrent deletes.** At most `delete_concurrency` delete requests are in flight, an
+  argument of `AgentSandboxDriver` with the default 16. Not found from a delete is success.
+- **Order.** Claims, then pools, then derived templates. The pods of the claims and the warm
+  replicas of the pools thus go first.
+- **Failures.** A delete that fails does not stop the other deletes. `reap` tries each object, then
+  raises an error that gives the number of objects that are left. A `429` tries again with a
+  backoff.
+- **A second reap is safe.** A reap that stopped, by an error, a timeout or a dead process,
+  continues with a second `reap(run_id)` from any process. The second call lists what is left.
+- **`verify_teardown(run_id)`** reads the same paginated lists and deletes nothing. It keeps the
+  names of the objects that are left, not the objects.
+
+`reap` returns the number of objects that it deleted. As arithmetic, not as a measurement: 30,000
+objects with 16 deletes in flight and 50 ms per request take about 94 s.
+
+The alternative is one `deletecollection` request for each kind (see
+[Open decisions](#open-decisions)). It is one request, but it needs the `deletecollection` right on
+the three resources, it returns no count, and a timeout of the request leaves a part of the objects
+with no report of which. The plan thus uses lists and deletes, which need only the `list` and
+`delete` rights that the driver has already.
 
 ### Labels and time to live
 
@@ -681,6 +714,10 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - **Credentials at the client.** This is a different trust model from a token for `ate-env-api`.
 - **A client that dies.** Its pools keep their warm replicas until a reap or an administrator
   deletes them (see [Cleanup when the client dies](#cleanup-when-the-client-dies)).
+- **A reap of a large run.** The reap is one delete request for each object, 16 at a time by default
+  (see [Reap of a large run](#reap-of-a-large-run)). The time of a reap grows with the number of
+  images of the run, and the pools hold their warm replicas until their delete. The time is not
+  measured.
 - **Cold start.** An image with no warm replica is a cold pod start. Warm pools cover fixed image
   sets.
 
@@ -696,6 +733,9 @@ with a KVM device has more privilege than a gVisor pod. Each type's page states 
 - Pod labels through the claim's `additionalPodMetadata`, opt-in (this plan), or a pod patch by the
   driver after `acquire`. The patch needs no allowlist entry in the controller and takes each label
   key. It needs the `patch` right on `pods` for the caller.
+- Paginated lists and bounded concurrent deletes in `reap` (this plan), or one `deletecollection`
+  request for each kind. The second is fewer requests. It needs one more right for the caller and
+  gives no count of the deleted objects.
 - No scheduled sweep (this plan), or a heartbeat and a sweep job. The driver writes a heartbeat time
   on each pool while the client runs. A documented `CronJob` deletes the objects of a run whose
   heartbeat is old. This closes the gap of the pools of a dead client, and adds a component in the
