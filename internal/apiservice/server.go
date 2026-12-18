@@ -87,7 +87,8 @@ type Server struct {
 	ProbeRunningBudget time.Duration
 	// WakeNoCapacityGrace, when positive, fails a guest call with
 	// ResourceExhausted once the router has said for this long that no
-	// worker has room for the environment; see ensureAwake. Zero (the
+	// worker has room for the environment, or that the environment is
+	// larger than every eligible worker; see ensureAwake. Zero (the
 	// default) keeps waiting for the whole WakeBudget.
 	WakeNoCapacityGrace time.Duration
 	// WarmMaxProbesPerNode caps the WarmImage probes in flight per node of
@@ -468,7 +469,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		lock.mu.RUnlock()
 		return "", nil, nil, err
 	}
-	if !lock.recreateDue(tmpl, time.Now()) {
+	if !lock.recreateDue(tmpl, image, time.Now()) {
 		return name, tmpl, lock.mu.RUnlock, nil
 	}
 	lock.mu.RUnlock()

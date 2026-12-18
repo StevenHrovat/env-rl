@@ -130,7 +130,9 @@ class ProcessServiceServicer:
         reads what each still holds, about 1 MiB at most, and it drops the rest
         and what that descendant writes later. Following with no interest in
         output (offsets past the end of the spool) is the way to wait for a
-        process to exit.
+        process to exit. When the guest prunes an exited process before the
+        stream reads all its output, the stream fails with NOT_FOUND and sends
+        no exit message, as a new stream for that process does.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

@@ -37,7 +37,13 @@ Quickstart:
 # Layer 3: Benchmark & RL Task Adapters
 from .adapters import BenchmarkAdapter, EvalResult, SweBenchAdapter
 from .async_fleet import AsyncSandboxFleet
-from .client import DEFAULT_ATESPACE, Client, tls_context_from_env
+from .client import (
+    DEFAULT_ATESPACE,
+    AuthTokenSource,
+    Client,
+    resolve_auth_token_source,
+    tls_context_from_env,
+)
 from .config import (
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
@@ -134,6 +140,8 @@ from .types import (
     ProcessInfo,
     ProcessOutput,
     ProcessState,
+    PullCheckResult,
+    PullCheckStatus,
     RawSandboxInstance,
     ReapReport,
     ResourceLimits,
@@ -151,8 +159,10 @@ from .types import (
 
 __all__ = [
     # Low-level API
+    "AuthTokenSource",
     "Client",
     "DEFAULT_ATESPACE",
+    "resolve_auth_token_source",
     "tls_context_from_env",
     "Env",
     "Process",
@@ -226,6 +236,8 @@ __all__ = [
     "EnvironmentStatus",
     "GuestProbe",
     "ProbeResult",
+    "PullCheckStatus",
+    "PullCheckResult",
     "SuspendMode",
     "EgressPolicy",
     "EgressRule",

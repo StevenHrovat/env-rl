@@ -7,6 +7,72 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: `SandboxFleet.preflight_report()` and
+  `AsyncSandboxFleet.preflight_report()` add opt-in worker pull-permission
+  probes (`check_pull=True`, one representative image per unique repository
+  scope and worker selector, capped at 4 in flight) and node image-cache disk
+  headroom checks (`node_disk_budget_bytes`, `image_sizes` and
+  `Task.metadata["image_bytes_compressed"]`, `unpack_factor=2.5`,
+  `disk_headroom_fraction`, and `PlacementDomain.node_cache_bytes` when
+  reported by the server). Disk headroom checks are not opt-in: with default
+  arguments, reports for loaded digest-pinned derived images now include a
+  `disk` or `disk:<domain>` check (`skipped` when no budget or server capacity
+  is available), which callers comparing the full `PreflightReport.checks` list
+  will observe. `MockBackendDriver` gains `fail_pull=False` for pull-check
+  simulation (#286, issue #230).
+- `EnvironmentService.CheckImagePull` RPC, Go client (`Client.CheckImagePull`),
+  and Python client (`Client.check_image_pull`, `PullCheckStatus`,
+  `PullCheckResult`) to verify worker-node registry pull access for a
+  digest-pinned `rootfs_image` via a bounded ephemeral probe without starting a
+  golden snapshot bake or leaving derived templates behind; and
+  `PlacementDomain.node_cache_bytes` across the proto, Go/Python clients,
+  `ImagePlacement.from_dict`, and `ate-env placement-domains` (both the JSON
+  integer field and a `CACHE` table column) (#285, issue #230).
+- `integrations/openhands`: add `AteEnvWorkspace.api_token_file` and
+  `ClusterConfig.auth_token_file` backed by `ate_env_rl.resolve_auth_token_source`,
+  with `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` fallback
+  (opt out with `api_token=""` or `ClusterConfig(auth_token=SecretStr(""))`) and
+  `CA-14` conflict checks against `SUBSTRATE_ENV_TLS_CLIENT_CERT`. HTTP requests
+  (via a per-request `httpx` hook, `proxy_headers()`, `_wait_for_health`, and
+  `alive`), shared gRPC clients (keyed by `(api_url, api_token, api_token_file,
+  SUBSTRATE_ENV_TLS_*)`), and `renew_ws_capability()` / `resume()` reload
+  atomically replaced token files without recreating the workspace or clients.
+  Fleet handle adapters forward `auth_token_file` and `auth_token=""` and drop
+  both handle auth defaults when callers pass either `api_token` or
+  `api_token_file`, and `FleetConfig.to_ate_env()` preserves file-backed auth
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-37 to OH-42; Ref #226).
+- `integrations/uni-agent`: route `AteEnvSandbox` with the default
+  `auth_token_env="SUBSTRATE_ENV_AUTH_TOKEN"` through
+  `ate_env_rl.resolve_auth_token_source()` so `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
+  works and reloads on atomic replace across `_client_for` (keyed by
+  `(endpoint, token or "", token_file)`) and the detached Ray
+  `_SandboxCoordinator` actor (receiving plain-`str` keyword-only `token_file`),
+  while keeping custom `auth_token_env` values isolated from both default
+  variables (`docs/plans/uni-agent/acceptance-criteria.md`, UA-16 to UA-18;
+  Ref #226).
+- `clients/python`: export `resolve_auth_token_source` and `AuthTokenSource`
+  from `ate_env_rl` and `ate_env_rl.client` to back `Client` and downstream
+  integrations with one bearer-token and token-file resolution path (thread-safe
+  atomic-replace reload, redacted `repr`/`str`, and `deepcopy` returning `self`),
+  and add `auth_token_file` support to `FleetConfig` (validated and normalized
+  to `str` without disk I/O), `SandboxFleet` / `AsyncSandboxFleet`,
+  `SubstrateBackendDriver` (eager validation when `client` is omitted), and all
+  six sync and async `reap_by_label`, `reap_orphans`, and `verify_by_label`
+  helpers (`docs/plans/caller-auth/acceptance-criteria.md`, CA-52 to CA-55;
+  Ref #226).
+- `examples/gpu-rl-eval`: two-episode GPU RL evaluation loops that run the
+  unmodified RSI-bench `tasks/improve-pdhg` and MLE-bench images through
+  `ate_env_rl` on a single-GPU `gvisor` `WorkerPool`, with a script that
+  registers `ROOTFS` `ActorTemplate`s. It needs a Substrate build with the
+  `ActorGPUs` preview gate (#272).
+- `ate-env manifest` takes `--wake-no-capacity-grace` and renders
+  `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
+  an environment that no worker has room for fails after the grace with
+  `ResourceExhausted` and `ate-env-start-failure: no-capacity`. Before, the
+  operator had to add the flag to the Deployment by hand. Use it on a pool
+  where a full pool is a normal state, for example one actor per worker.
+  Without the flag, or with `0`, the manifest is unchanged and the server
+  waits the whole wake budget (#217).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
@@ -703,6 +769,9 @@ user needs to know across them.
   `ate-env-guest` has no flag for it. Environments get this with a guest
   image from this release; a golden snapshot keeps the guest it was baked
   with (`WF-22` to `WF-24`, `WF-26`, `WF-27`, #43).
+- `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
+  now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
+  errors instead of retrying until the probe timeout (#285).
 - OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
   liveness and identity via `Client.probe` alongside `/health`. After its first
   health wait succeeds, the workspace probes once with a 10 s deadline to keep
@@ -1956,6 +2025,70 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-api`: `ProbeEnvironment` now returns `RUNNING` and
+  `GUEST_PROBE_UNREACHABLE` when a probe try returns `Canceled` at or after
+  `ProbeRunningBudget` expiry while the caller context is live. Before, a try
+  that returned `Canceled` at the exact budget deadline before Go's context
+  timer set `tryCtx.Err()` returned `Canceled` instead, unlike budget-capped
+  re-reads (`docs/plans/ate-env-api/acceptance-criteria.md`, `AE-26`, `AE-32`,
+  #267, Ref #140).
+- `clients/python`: fixed two two-loop TTL renewal cancellation races and
+  closed-loop pending-call cleanup in `SubstrateBackendDriver` and
+  `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
+  `resize_pool_async` while awaiting `restore_after_failed_delete_async` now
+  restores TTL renewal on the controller loop. Cancelling `acquire_async` while
+  awaiting `report_warm_claim_not_found_async` now removes the expired actor
+  from `_owned_actors` and the renewal set and records the pooled loss once.
+  `recover_if_loop_closed` now resolves stale `_pending_calls` and
+  `_pending_teardown_futs` for the abandoned injected loop, removes those
+  teardown targets from `_entries`, and records their teardown generations in
+  both the non-empty and empty-entries paths
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
+  Ref #132).
+- `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
+  longer reopens the stream when a server failure such as `PermissionDenied`
+  arrives as the output window ends. It returns the failure from that attempt,
+  as the Python client does. A resumable failure there, such as `Unavailable`,
+  now counts against the reopen budget and `ate_env.output_resumes` (#245).
+- `ate-env-guest`: a `StreamProcessOutput` stream of an exited process that the
+  pruner forgets before the stream reads all its output now fails with
+  `NotFound` and the message `process "<id>" not found`, as a new stream after
+  the prune does. Before, the stream read the removed spool as its end and sent
+  the `exit` message with the rest of the output missing. The Go and Python
+  clients report it as a lost process (`ProcessLostError`). A stream that has
+  already read all the output still ends with the `exit` message
+  (docs/plans/resumable-exec/acceptance-criteria.md, RS-48, issue #244).
+- `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
+  float such as `10**400`, now raises `ValueError` before any RPC. This covers
+  `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
+  `probe` and `server_info`, `lost_sandbox_error`, and the `Env`,
+  `SandboxHandle`, `SubstrateEnvClientRuntime` and Harbor calls that pass their
+  `timeout` to them. Before, grpc did not send a call with an infinite
+  `timeout`. It failed the call with `DEADLINE_EXCEEDED`, so
+  `lost_sandbox_error` returned `None` with no probe. `10**400` raised
+  `OverflowError`. A negative number that a float rounds to `-0.0`, such as
+  `Fraction(-1, 10**400)`, now raises `ValueError` too. Before, it was
+  accepted as a `timeout` of zero. The `ValueError` message now starts with
+  `ate_env_rl: timeout must be a finite number of seconds, zero or more`. A
+  caller that forwards an infinite budget to these calls, such as Harbor with
+  `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.
+  Before, it got the error of the failed call
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
+- `clients/python`: a finite `timeout` above 100 years (3,153,600,000 s), as
+  seconds or as a `timedelta` such as `timedelta.max`, now raises `ValueError`
+  before any RPC in the same calls. A `timeout` of exactly 100 years is
+  accepted. Before, grpc did not send a call when `time.time() + timeout`
+  reached 11 April 2262, about 235 years from 2026. It failed the call with
+  `DEADLINE_EXCEEDED`, so `lost_sandbox_error` returned `None` with no probe.
+  A `timeout` between 100 years and that limit worked before and is now
+  refused. For no deadline, pass `None`. Code that forwards a budget above 100
+  years to these calls fails in a new way. `reap_by_label` and `reap_orphans`
+  (`deadline_s`), Harbor `set_network_policy` (`network_policy_timeout_sec`)
+  and the E2B `update_network` (`request_timeout`) raise the `ValueError`.
+  `ate-env-fleet reap --deadline-s` exits 2 with its text. Without a
+  `deadline_s`, a `delete_timeout_s` above 100 years reports each delete as
+  failed with its text. The fleet feature check wraps it in `PreflightError`
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
 - `ate-env-api`: a guest call to an environment that is larger than every
   eligible worker now counts as no-capacity. Substrate `v1.1.0` answers `the
   actor is larger than every eligible worker` for it, and `ate-env-api` matched
@@ -1964,6 +2097,14 @@ user needs to know across them.
   `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
   `-wake-budget` and had no trailer. Without the grace the call still waits the
   wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
+- `CreateEnvironment`, `EnsureImageTemplate` and `WarmImage` with a
+  `rootfs_image` now rebake, at once, a derived template whose golden snapshot
+  failed when the request names the same digest from another repository
+  (compared without tag or digest). The derived name keeps only the digest, so a
+  create that named a reachable registry used to wait out the 10-minute backoff
+  on a template that failed on an unreachable one. Within one replica, each
+  failing repository triggers an immediate rebake at most once per 10-minute
+  backoff, and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
