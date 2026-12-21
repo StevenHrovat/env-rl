@@ -7,6 +7,9 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `benchmarking/swebench/run-in-cluster.sh`: add `BUILD_ONLY=1` (build and push the loader image
+  without launching a Job) and `LOADER_IMAGE=<image>` (launch a Job from a prebuilt image without
+  `KO_DOCKER_REPO` or `ko` on the client, and without `go` when `SKIP_REPORT=1`).
 - `ate-env manifest template` takes `--snapshot-fidelity memory|rootfs` and
   `--golden-snapshot enabled|disabled`, and renders the template's
   `snapshotConfig.preferredFidelity` and `goldenSnapshotConfig.mode` from
