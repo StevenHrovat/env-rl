@@ -927,10 +927,10 @@ A deployment made without `ate-env manifest` mounts the file itself (as a direct
 ## 10. Optional: mTLS, OIDC and named-token callers
 
 By default each caller presents the one static token, and the policy sees it as `token:static`.
-Named tokens (below) give each caller a token of its own without certificates or an issuer. Two
-manifest flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
-without a policy, each such caller could use every atespace, and the command fails with no output.
-Neither works with `--insecure-no-auth`.
+Named tokens (below) give each caller a token of its own without certificates or an issuer. The mTLS
+and OIDC manifest flags below give callers principals of their own, and each needs
+`--api-authz-policy-file` (section 9): without a policy, each such caller could use every atespace,
+and the command fails with no output. Neither works with `--insecure-no-auth`.
 
 **Pod identity certificates (mTLS).** `--api-client-ca=podidentity` projects the live
 `podidentity.podcert.ate.dev/identity` ClusterTrustBundle at
@@ -1036,8 +1036,18 @@ without `subPath`, so an update reaches the pod: removing a line revokes that to
 request. A writer must replace the file atomically (as a Secret swap does) and must not write it in
 place: a partial write can load a prefix of a token, and an in-place write with the same size and
 modification time is missed. Port capabilities stay keyed with the static token, so a named caller
-sends its token in `X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet
-(`CA-50` of [the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
+sends its token in `X-Env-Authorization` instead.
+
+`ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that Secret this way and
+passes `-auth-tokens-file`. It works next to `--auth-token-secret` and fails with
+`--insecure-no-auth`. The pod does not start until the Secret and its key `tokens` exist. Create
+the Secret from the file, update it the same way, and name it in the manifest:
+
+```bash
+kubectl -n ate-env create secret generic ate-env-api-tokens --from-file=tokens=tokens.txt \
+  --dry-run=client -o yaml | kubectl apply -f -
+ate-env manifest --auth-tokens-secret ate-env-api-tokens ... | kubectl apply -f -
+```
 
 ## Upgrading a live deployment
 
