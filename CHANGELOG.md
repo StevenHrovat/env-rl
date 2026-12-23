@@ -829,6 +829,12 @@ user needs to know across them.
     `golden_timeout` per `--parallel` slot, reporting the derived `template` name on golden
     timeout, and retaining partial `coverage` after a mid-stream `WarmImage` error); removed
     `ate_env_harbor.warm.wait_for_golden`.
+- `ate-env-api`: `CreateEnvironment` and `ForkEnvironment` skip `CreateActorEgressPolicy` when
+  the effective egress policy has no rules (Substrate denies all egress when no policy row is
+  stored). `GetEnvironmentEgressPolicy` now returns an empty deny-all `EgressPolicy` for any
+  existing environment with no stored policy row instead of `NotFound` (`NotFound` is still
+  returned for unknown environments). Callers can no longer distinguish an explicit deny-all
+  policy from an environment that never had a policy; both deny all egress (#289).
 - `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
   now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
   errors instead of retrying until the probe timeout (#285).
