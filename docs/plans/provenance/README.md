@@ -1,6 +1,6 @@
 # Plan: provenance of an environment
 
-Status: proposal against `main` at `65f6bc1`. The criteria are rows `PV-1` to `PV-20` of
+Status: proposal against `main` at `518f5272`. The criteria are rows `PV-1` to `PV-21` of
 [acceptance-criteria.md](./acceptance-criteria.md). Issue: #307.
 
 ## Goal
@@ -44,14 +44,22 @@ Add an optional read-only `Provenance` message on `Environment`:
   `ActorTemplate`, or `Containers[0].Image` when the template mounts no guest volume.
   `cmd/ate-env-guest` embeds no version flag, so the template's guest image reference is the
   non-waking guest identifier.
-- `egress_policy_digest`: create-time (or fork-time) digest of the effective egress policy. `""`
-  when no policy is attached; `"sha256:<64-lowercase-hex>"` over the sorted canonical
-  `(protocol, hostname, port)` pair set matching `sameEgressAccess`
-  (`internal/apiservice/egresspolicy.go`) when a policy is attached, including an empty deny-all
-  policy (`Rules: []`). When `CreateEnvironmentRequest.egress_policy` is omitted and
-  `s.DefaultEgressPolicy != nil`, the effective policy is `s.DefaultEgressPolicy`
-  (`internal/apiservice/server.go`), so the digest is not `""`. Later `SetEnvironmentEgressPolicy`
-  calls do not change `egress_policy_digest` or `digest`.
+- `egress_policy_digest`: create-time (or fork-time) digest of the effective egress policy, as
+  `"sha256:<64-lowercase-hex>"` over the sorted canonical `(protocol, hostname, port)` pair set
+  matching `sameEgressAccess` (`internal/apiservice/egresspolicy.go`). It is never `""`. Since #289,
+  `CreateEnvironment` (`internal/apiservice/server.go`) and `ForkEnvironment`
+  (`internal/apiservice/fork.go`) skip `CreateActorEgressPolicy` whenever the resolved policy has no
+  rules, and `GetEnvironmentEgressPolicy` returns an empty deny-all policy when no Substrate row
+  exists. A fork therefore reads `ate.ErrNotFound` both for a source created without a policy and
+  for one created with an empty policy. One rule covers both, and matches what the environment
+  enforces: the digest is taken over the rules the environment ends up with. No policy, an omitted
+  `egress_policy` with no server default, an explicit empty policy (`Rules: []`), an empty server
+  default, a legacy 0-rule row, and `ate.ErrNotFound` on the fork's read of the source policy all
+  give the digest of the empty pair set, `"sha256:" + hex(sha256("ate-env-egress-v1\n"))`. When
+  `CreateEnvironmentRequest.egress_policy` is omitted and `s.DefaultEgressPolicy != nil`, the
+  effective policy is `s.DefaultEgressPolicy` (`internal/apiservice/server.go`). On a fork, the
+  source policy read is converted with `envEgressPolicy` before hashing. Later
+  `SetEnvironmentEgressPolicy` calls do not change `egress_policy_digest` or `digest`.
 - Egress pair encoding: the digest is `"sha256:" + hex(sha256(bytes))`, where `bytes` is
   `"ate-env-egress-v1\n"` followed by one line per distinct pair,
   `<len>:<protocol><len>:<hostname><len>:<port>\n`, with each `<len>` the decimal UTF-8 byte length
@@ -76,13 +84,25 @@ Add an optional read-only `Provenance` message on `Environment`:
   `"ate-env-provenance-v1\n"` followed by length-prefixed UTF-8 lines `<name>=<byte_len>:<value>\n`
   in fixed order: `template_atespace`, `template_name` (both read from `Environment.template`,
   avoiding a duplicate template field on `Provenance`), `rootfs_image_digest`, `guest_image`,
-  `egress_policy_digest`, `source_environment`, and `source_tag`.
+  `egress_policy_digest`, `source_environment`, and `source_tag`. `rootfs_image_digest` and
+  `egress_policy_digest` after `sha256:`, and `digest` after `v1:`, all use 64 lowercase hex
+  characters.
+- Storage key: provenance is stored as JSON in the `provenance` data key of the environment's
+  `envstore` ConfigMap, next to `uid`, `labels` and `expire_time`. `Store.object` rebuilds
+  `ConfigMap.Data` from the record, so every write path (including `SetEnvironmentTimeToLive` and
+  `deleteExpired`) carries the stored provenance through unchanged, whether or not
+  `--environment-provenance` is set on that replica.
 
 ### Digest stability
 
 `v1:` hashes those seven fields in that fixed order. Future server versions that add fields to
 `Provenance` keep `v1:` digests identical for unchanged environments; incorporating a new field
 requires a new scheme prefix (`v2:`).
+
+The planned `CreateEnvironmentRequest.source_snapshot` and `ForkEnvironmentRequest.source_snapshot`
+(`docs/plans/ate-env-api/snapshots.md`, #202) are not covered by `PV-1` to `PV-21`. An environment
+created or forked from a snapshot would need its own rule for `rootfs_image_digest`, `guest_image`
+and lineage, to be specified when that plan lands.
 
 ### Storage and feature gate
 
@@ -96,9 +116,12 @@ refuses to start when the flag is set and `--environment-store` is empty. "Prove
 (`docs/plans/ate-env-api/acceptance-criteria.md`: no store object for an environment with no labels
 and no time to live) and its tests `TestNoTimeToLiveMakesNoKubernetesCall` and
 `TestNoLabelsMakesNoKubernetesCall` intact by default. With provenance on, `EM-3` does not apply:
-every `CreateEnvironment` writes one store object and makes at most one `GetActorTemplate` call, and
-every `ForkEnvironment` writes one store object per copy (up to 64). PR 2 states this exception in
-`docs/plans/ate-env-api/acceptance-criteria.md` and `environment-metadata.md`.
+every `CreateEnvironment` writes one store object, and every `ForkEnvironment` writes one store
+object per copy (up to 64). A create with `rootfs_image` omitted makes one additional
+`GetActorTemplate` call to read the base template; a create with `rootfs_image` set reuses the
+derived template that `ensureImageTemplate` already resolved and makes no additional call (that
+resolution itself makes 2 to 3 `GetActorTemplate` calls on a cache miss or race). PR 2 states this
+exception in `docs/plans/ate-env-api/acceptance-criteria.md` and `environment-metadata.md`.
 
 - **Provenance on:** `GetServerInfoResponse.features` lists `"provenance"`. `CreateEnvironment`,
   `ForkEnvironment`, and `SetEnvironmentTimeToLive` return the written provenance directly without
@@ -107,24 +130,55 @@ every `ForkEnvironment` writes one store object per copy (up to 64). PR 2 states
   informer lag, on UID mismatch after ID reuse, or for environments created before provenance was
   on, `Environment.provenance` is unset (`nil`). On partial failure during `ForkEnvironment`,
   `undoFork` removes created copy actors, their store records, and the fork tag.
+- **Failures on create:** with `rootfs_image == ""`, the provenance `GetActorTemplate` of the base
+  template runs after `CreateActor`, because `CreateActor` has already failed for a missing
+  template. If that read fails, or the provenance store write fails, the create rolls back like
+  `writeCreateMetadata` (`internal/apiservice/timetolive.go`): it deletes the actor with
+  `DeleteWithUID` and returns `Unavailable` when the delete succeeds, and returns `Internal`,
+  leaving the environment in place, when the delete fails or the actor has no uid. A template that
+  disappeared between `CreateActor` and the read returns `FailedPrecondition`, as a missing base
+  template does elsewhere in `CreateEnvironment`.
+- **Failures on fork (`PV-9`):** a failed provenance store write for a copy fails the fork and runs
+  the rollback of `AE-12` and `AE-19`, including the ownership claims of coalesced forks (#312), and
+  returns `toGRPCError(err)` of the store write (`internal/apiservice/server.go`): the store error's
+  own gRPC code when it carries one, and `Internal` otherwise, as a failed copy already does on
+  `main`. `Store.Put` returns only `error`, so the rollback reads the copy's store object first and
+  deletes it only when its `uid` is the copy actor's uid, using the object's Kubernetes UID and
+  resource version that `Store.Delete` requires. If deleting a copy's store record fails after its
+  actor is deleted, the fork tag is still deleted; `SweepOrphans` removes the leaked ConfigMap,
+  whose actor no longer exists.
+- **Provenance off on an existing record:** with `--environment-store=configmaps` and
+  `--environment-provenance` unset, an environment whose ConfigMap carries provenance still returns
+  `Environment.provenance` unset, and later writes keep the stored provenance (see Storage key).
+- **Rolling upgrade:** `Store.object` in a replica from before PR 2 rebuilds `ConfigMap.Data`
+  without `provenance`. Enable `--environment-provenance` only after every `ate-env-api` replica
+  runs PR 2 or later; otherwise an older replica's `SetEnvironmentTimeToLive` or `deleteExpired`
+  wipes stored provenance.
+- `ate-env manifest` does not gain `--environment-provenance` in PR 2; that is a follow-up.
 - **Provenance off (default: `--environment-store` empty, or `--environment-provenance` unset):**
   `GetServerInfoResponse.features` does not list `"provenance"`, `Environment.provenance` is unset
   (`nil`) on all responses, and no provenance is written.
 
 ### Access control and threat model
 
-Authorization in `internal/apiservice/authz.go` is per gRPC method. A principal authorized for
-`GetEnvironment` or `ListEnvironments` without `GetEnvironmentEgressPolicy` receives
-`provenance.egress_policy_digest`, `source_environment`, and `source_tag`. That lets the principal
-detect whether two environments started with the same egress policy and test small rule sets offline
-by trial. Provenance stays on `Environment` under the read method's existing atespace check; PR 2
-documents this exposure in `docs/security/threat-model.md`.
+Authorization in `internal/apiservice/authz.go` is per atespace, not per method: a bound principal
+may call every method on an atespace it is bound to (decision `CA-I`,
+`docs/plans/caller-auth/authorization.md`). Provenance therefore adds no new reader within an
+atespace. PR 2 documents these exposures in `docs/security/threat-model.md`:
+
+- Provenance fields are stored in plaintext in the environment's ConfigMap, readable by anything
+  that can read ConfigMaps in the namespace, across all atespaces. Turning provenance on waives
+  `EM-3`, so environments that would have had no store object now have one.
+- Each environment with provenance on gets a store object, and each replica's informer holds it in
+  memory, up to 64 more ConfigMaps per `ForkEnvironment` call.
+- `egress_policy_digest` keeps the create-time policy after later `SetEnvironmentEgressPolicy`
+  calls, and `source_tag` keeps the fork tag name after the tag is deleted.
 
 ## Pull requests
 
 1. These acceptance criteria.
-2. Proto field, `--environment-provenance` flag, `envstore` persistence, `internal/apiservice`
-   implementation with tests named by criterion, `docs/api.md`, `docs/glossary.md`,
-   `docs/security/threat-model.md`, the `EM-3` exception in `docs/plans/ate-env-api`, and
-   `CHANGELOG.md`.
+2. Proto field, `--environment-provenance` flag, `envstore` persistence (preserving the `provenance`
+   key on every write), `internal/apiservice` implementation with tests named by criterion,
+   `docs/api.md`, `docs/glossary.md`, `docs/security/threat-model.md`, the `EM-3` exception in
+   `docs/plans/ate-env-api`, and `CHANGELOG.md`.
 3. `clients/go` and `clients/python` (`ate_env_rl`) support with client tests named by criterion.
