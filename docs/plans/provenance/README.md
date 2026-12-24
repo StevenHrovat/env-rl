@@ -128,25 +128,34 @@ exception in `docs/plans/ate-env-api/acceptance-criteria.md` and `environment-me
   waiting for the informer. `GetEnvironment` and `ListEnvironments` read provenance from the store
   informer (`withMetadata`), adding zero Substrate control-plane RPCs and zero router calls. During
   informer lag, on UID mismatch after ID reuse, or for environments created before provenance was
-  on, `Environment.provenance` is unset (`nil`). On partial failure during `ForkEnvironment`,
-  `undoFork` removes created copy actors, their store records, and the fork tag.
+  on, `Environment.provenance` is unset (`nil`). On partial failure during `ForkEnvironment`, the
+  rollback of `AE-13` and `AE-19` removes the copy actors that the failed call owns, with their
+  store records, and `forkPrep.release` deletes the fork tag only when the last holder leaves and no
+  copy needs it.
 - **Failures on create:** with `rootfs_image == ""`, the provenance `GetActorTemplate` of the base
   template runs after `CreateActor`, because `CreateActor` has already failed for a missing
   template. If that read fails, or the provenance store write fails, the create rolls back like
   `writeCreateMetadata` (`internal/apiservice/timetolive.go`): it deletes the actor with
   `DeleteWithUID` and returns `Unavailable` when the delete succeeds, and returns `Internal`,
-  leaving the environment in place, when the delete fails or the actor has no uid. A template that
-  disappeared between `CreateActor` and the read returns `FailedPrecondition`, as a missing base
-  template does elsewhere in `CreateEnvironment`.
+  leaving the environment in place, when the delete fails or the actor has no uid. When a template
+  that disappeared between `CreateActor` and the read meets a successful rollback,
+  `FailedPrecondition` takes precedence over `Unavailable`, as a missing base template does
+  elsewhere in `CreateEnvironment`; when that rollback fails or the actor has no uid, the create
+  returns `Internal` and leaves the environment in place.
 - **Failures on fork (`PV-9`):** a failed provenance store write for a copy fails the fork and runs
-  the rollback of `AE-12` and `AE-19`, including the ownership claims of coalesced forks (#312), and
+  the rollback of `AE-13` and `AE-19`, including the ownership claims of coalesced forks (#312), and
   returns `toGRPCError(err)` of the store write (`internal/apiservice/server.go`): the store error's
   own gRPC code when it carries one, and `Internal` otherwise, as a failed copy already does on
-  `main`. `Store.Put` returns only `error`, so the rollback reads the copy's store object first and
-  deletes it only when its `uid` is the copy actor's uid, using the object's Kubernetes UID and
-  resource version that `Store.Delete` requires. If deleting a copy's store record fails after its
-  actor is deleted, the fork tag is still deleted; `SweepOrphans` removes the leaked ConfigMap,
-  whose actor no longer exists.
+  `main`. When several copies fail, the fork returns the first copy error in request order, as
+  `AE-19` does. The rollback removes only the copy actors that the failed call owns, by uid, as
+  `AE-13` decides for coalesced siblings, and deletes each such copy's store record. `Store.Put`
+  returns only `error`, so the rollback reads the copy's store object first and deletes it only when
+  its `uid` is the copy actor's uid, using the object's Kubernetes UID and resource version that
+  `Store.Delete` requires. `forkPrep.release` deletes the fork tag only when the last holder leaves
+  and no copy needs it, so a coalesced sibling that succeeded keeps its actors, their records, and
+  the shared tag, whose deletion would make that sibling's suspended copies unrecoverable. A store
+  record left behind after its actor is deleted is a leaked ConfigMap that `SweepOrphans` removes;
+  it alone does not keep the fork tag.
 - **Provenance off on an existing record:** with `--environment-store=configmaps` and
   `--environment-provenance` unset, an environment whose ConfigMap carries provenance still returns
   `Environment.provenance` unset, and later writes keep the stored provenance (see Storage key).
