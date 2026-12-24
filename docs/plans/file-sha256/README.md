@@ -1,6 +1,6 @@
 # Plan: SHA-256 digests on ReadFile and WriteFile
 
-Status: proposal against `main` at `ebdebe3`. The criteria are rows `SH-1` to `SH-14` of
+Status: proposal against `main` at `ebdebe3`. The criteria are rows `SH-1` to `SH-15` of
 [acceptance-criteria.md](./acceptance-criteria.md). Issue: #308.
 
 ## Goal
@@ -20,7 +20,9 @@ they do not re-read files or run a separate `StartProcess` call to hash them.
 Today `proto/ateenv/v1alpha/guest.proto` defines `ReadFileResponse` with only `chunk`,
 `WriteFileRequest` with `path`, `mode`, `seek_offset`, and `chunk`, and `WriteFileResponse` with
 only `bytes_written`. `guest/filesystem` streams every byte through `ReadFile` and `WriteFile` in
-O(1) memory, and `internal/apiservice` forwards both streams without buffering.
+O(1) memory, and `internal/apiservice` forwards both streams without buffering. Since `66c34639`
+(`v0.1.0` and later), `guest.NewServer` and `ate-env-api` reject requests that carry unknown fields
+with `InvalidArgument` (`internal/unknownfields`, `docs/api.md`, "Unknown fields").
 
 ## Design
 
@@ -37,33 +39,76 @@ Add three fields in `proto/ateenv/v1alpha/guest.proto`:
   trailing empty-chunk message preserves O(1) streaming without a lookahead buffer, handles empty
   files uniformly, and remains backwards-compatible with existing Go and Python clients that skip
   empty chunks. A mid-stream read error returns that gRPC error and sends no trailing `sha256`
-  message.
-- `WriteFileRequest.expected_sha256` (field 5, `string`): optional lowercase 64-character
-  hexadecimal SHA-256 digest read from the first message only and ignored on subsequent messages,
-  matching `path`, `mode`, and `seek_offset`. When empty, the guest skips verification and still
-  computes `WriteFileResponse.sha256`. When non-empty and malformed (anything other than 64
-  lowercase hex characters `[0-9a-f]{64}`), `WriteFile` fails with `InvalidArgument` before creating
-  or modifying the target file or any temporary file.
+  message. The comment on `ReadFileRequest.mode` (`guest.proto:301`) currently says such a stream
+  "ends without chunks". PR 2 updates it to describe the single trailing empty-chunk message that
+  carries `sha256`.
+- `WriteFileRequest.expected_sha256` (field 5, `string`): lowercase 64-character hexadecimal SHA-256
+  digest read from the first message only and ignored on subsequent messages, matching `path`,
+  `mode`, and `seek_offset`. It is an implicit-presence proto3 `string`, so proto3 omits field 5
+  when it is empty and older servers see no unknown field. When empty, the guest skips verification
+  and still computes `WriteFileResponse.sha256`. When non-empty and malformed (anything other than
+  64 ASCII lowercase hex characters `[0-9a-f]{64}`, including uppercase `A-F`, other lengths, and a
+  `sha256:` prefix), `WriteFile` fails with `InvalidArgument` before creating any parent directory,
+  target file, or temporary file.
 - `WriteFileResponse.sha256` (field 2, `string`): lowercase 64-character hexadecimal SHA-256 digest
   of all bytes written in that RPC.
+
+### Validation order
+
+On the first message, `WriteFile` validates in this order and stops at the first failure:
+
+1. `path`: empty path is `InvalidArgument`, a path outside the confined root is `PermissionDenied`
+   (`resolveAndValidatePath`).
+2. `seek_offset < 0`: `InvalidArgument`.
+3. Non-empty malformed `expected_sha256`: `InvalidArgument`.
+4. With `expected_sha256 != ""` and `seek_offset == 0`: a resolved path equal to the confined root
+   (`filePath == s.rootDir`, reached by `path` `.` or the root itself) is `InvalidArgument`, and a
+   target that is an existing directory is `InvalidArgument`.
+
+Steps 2 to 4 run before `os.MkdirAll`, so rejected requests create no parent directories. Today
+`seek_offset < 0` is checked after `os.MkdirAll` (`guest/filesystem/service.go:209-225`). PR 2 moves
+that check ahead of `os.MkdirAll` for every `WriteFile`, which only changes the side effect of an
+already failing request. Path confinement stays lexical, as today: `resolveAndValidatePath` does not
+resolve symlinks.
 
 ### Seek offset and atomicity
 
 - `seek_offset == 0` with `expected_sha256 != ""`: the guest creates a sibling temporary file in the
-  target's parent directory (same filesystem and inside the sandbox root), streams chunks into it
-  while updating the SHA-256 hasher, closes it, applies the target file mode (`mode` when non-zero,
-  `0644` otherwise), and compares the computed digest against `expected_sha256`. On a match, the
-  guest atomically renames the temporary file over the target path and returns `WriteFileResponse`.
-  On a mismatch, the guest removes the temporary file and returns `DATA_LOSS`, leaving any previous
-  target file intact (or leaving no target file when none existed). On a mid-stream error or client
-  cancellation before EOF, the guest removes the temporary file and leaves any previous target file
-  intact.
+  target's parent directory with `os.CreateTemp` and a short fixed prefix (`.sha256-`), whose unique
+  suffix avoids `ENAMETOOLONG` on 255-byte file names, `*` expansion, and collisions between
+  concurrent writes to one path. It streams chunks into the temporary file while updating the
+  SHA-256 hasher, closes it, and compares the computed digest against `expected_sha256` while the
+  temporary file still has `os.CreateTemp`'s `0600` mode. On a match, the guest sets the final mode
+  (see below), atomically renames the temporary file over the target path, and returns
+  `WriteFileResponse`. On a mismatch, the guest removes the temporary file and returns `DATA_LOSS`,
+  leaving any previous target file intact (or leaving no target file when none existed). On client
+  cancellation, a stream error, or a write, close, chmod, or rename failure (for example `ENOSPC` or
+  a permission error), the guest removes the temporary file, leaves any previous target file intact,
+  and returns the error (`PermissionDenied` when the parent directory denies creating the temporary
+  file, otherwise `Internal`). Parent directories that `os.MkdirAll` created for the request stay in
+  place after a mismatch or failure, as after any failed write today. A stream with one message and
+  an empty `chunk` writes and hashes the empty byte string. A client stream with no message still
+  returns `InvalidArgument` (`no file data received`).
+- Mode on a verified write: when the target exists as a regular file, the replacement keeps that
+  file's permission bits, whatever `mode` the request carries, matching `os.OpenFile` with `O_TRUNC`
+  today and the `guest.proto` comment that `mode` applies when the file is created. When the target
+  does not exist, the new file gets `mode & 0o777` (or `0644` when `mode == 0`) with the process
+  umask applied. When the target path is a symlink, `os.Rename` replaces the link itself with the
+  new regular file, which differs from today's direct write that follows the link. PR 2 documents
+  this difference in `guest.proto` and `docs/api.md`.
 - `seek_offset == 0` with `expected_sha256 == ""`: the guest writes as today while computing the
   SHA-256 incrementally and returns `WriteFileResponse.sha256`.
 - `seek_offset > 0`: `sha256` and `expected_sha256` cover only the bytes streamed in that RPC,
-  avoiding extra disk reads on large files. Writes occur in place. On an `expected_sha256` mismatch,
-  the guest returns `DATA_LOSS`. Partial in-place writes are not rolled back; PR 2 documents this
+  avoiding extra disk reads on large files. Zero bytes that the guest adds when `seek_offset` is
+  past the end of the file are not hashed. Writes occur in place. On an `expected_sha256` mismatch,
+  the guest returns `DATA_LOSS`. Partial in-place writes are not rolled back. PR 2 documents this
   explicitly in `proto/ateenv/v1alpha/guest.proto` and `docs/api.md`.
+- Limits of the temporary file: a verified write needs up to twice the file size of free disk space
+  while it runs, the guest does not call `fsync` before the rename, and a guest killed with
+  `SIGKILL` mid-write can leave a `.sha256-*` temporary file behind. When the caller's `io.Reader`
+  fails mid-stream, `clients/go` (`clients/go/env.go:537-584`) returns without cancelling the
+  stream, so the guest keeps the temporary file until the caller's `ctx` ends or the router times
+  out. PR 3 cancels the stream in that case.
 
 ### Proxy forwarding and feature advertisement
 
@@ -71,25 +116,75 @@ Add three fields in `proto/ateenv/v1alpha/guest.proto`:
   payloads, preserving `sha256`, `expected_sha256`, and `DATA_LOSS` errors from the guest.
 - `GetServerInfoResponse.features` lists `"file_sha256"` (`FeatureFileSHA256 = "file_sha256"` in
   `internal/apiservice/serverinfo.go`).
-- Compatibility with older guest images: `GetServerInfo` advertises the API server's support. An
-  older guest image running behind a newer `ate-env-api` leaves `sha256` empty on responses and
-  ignores `expected_sha256`. Callers that require verification check for a non-empty `sha256` in the
-  response when talking to mixed-version fleets.
+
+### Compatibility with older guests and servers
+
+`GetServerInfo` describes `ate-env-api`. Each environment's guest binary comes from its golden
+snapshot or image, so `"file_sha256"` in `features` does not prove that a given environment's guest
+supports the fields.
+
+- Older `ate-env-api` (built with `unknownfields`): rejects a non-empty `expected_sha256` on the
+  first message with `InvalidArgument` ("carries field numbers") before waking a suspended
+  environment. `ReadFile` and writes without `expected_sha256` succeed with `sha256 == ""`.
+- Guest built since `66c34639` (`v0.1.0` through `v0.3.0`) behind a newer `ate-env-api`: the API
+  wakes the guest and forwards the request, and the guest rejects a non-empty `expected_sha256` with
+  `InvalidArgument` ("carries field numbers") without creating the file. `ReadFile` and writes
+  without `expected_sha256` succeed with `sha256 == ""`.
+- Guest built before `66c34639`: ignores `expected_sha256`, writes without verifying, and returns
+  `sha256 == ""`.
+- Callers and SDKs on mixed-version fleets: treat `sha256 == ""` on a successful response as "no
+  digest available", treat an `InvalidArgument` whose message contains "carries field numbers" as a
+  version mismatch (`docs/api.md`), and do not retry either. A caller that needs verification sends
+  `expected_sha256` only when it accepts that older guests fail or, before `66c34639`, skip
+  verification, and checks that the response carries a non-empty `sha256`.
 
 ### Clients
 
-- `clients/go` keeps the existing `ReadFile`, `WriteFile`, and `WriteFileAt` signatures intact, adds
-  digest-returning and `expected_sha256` support for callers that opt in, and maps `codes.DataLoss`
-  through `fromGRPCError`.
-- `clients/python` (`ate_env_rl`) keeps existing `read_file`, `read_file_bytes`, and `write_file`
-  callers working, exposes the returned `sha256` on reads and writes, accepts `expected_sha256` on
-  `write_file` (mapping `DATA_LOSS` through `map_rpc_error`), and exposes `"file_sha256"` via
-  `get_server_info`.
+- `clients/go` keeps `Env.ReadFile(ctx, p) (io.ReadCloser, error)`, `Env.WriteFile`, and
+  `Env.WriteFileAt` (both returning `error`) unchanged and adds:
+  - `Env.ReadFileSHA256(ctx, p) (FileReader, error)`, where `FileReader` is an `io.ReadCloser` with
+    `SHA256() (string, bool)`. `SHA256` returns `("", false)` before EOF, after an error or an early
+    `Close`, and when the guest returned `sha256 == ""`. It returns the digest and `true` after the
+    reader returned `io.EOF`.
+  - `Env.WriteFileSHA256(ctx, p, r, mode, expectedSHA256) (WriteResult, error)` and
+    `Env.WriteFileAtSHA256(ctx, p, offset, r, mode, expectedSHA256) (WriteResult, error)`, where
+    `WriteResult` has `BytesWritten int64` and `SHA256 string` (`""` when the guest returned no
+    digest). An empty `expectedSHA256` skips verification.
+  - `DATA_LOSS` keeps today's mapping: `fromGRPCError` returns an error with
+    `status.Code(err) == codes.DataLoss`, no new sentinel, and `Retryable(err) == false`. The
+    `read_file` and `write_file` spans and metrics (`AC-G10`) stay on the new methods.
+- `clients/python` (`ate_env_rl`) keeps `Env.read_file` (yields `bytes`), `Env.read_file_bytes`
+  (returns `bytes`), and `Env.write_file` (returns `int`) working and adds:
+  - `Env.read_file_sha256(path) -> FileRead`, an async iterator of `bytes` with a `sha256` attribute
+    that is `None` before the iterator is exhausted, after an error or early close, and when the
+    guest returned `sha256 == ""`, and the digest string after exhaustion.
+  - `Env.write_file(..., *, mode=0o644, seek_offset=0, expected_sha256: str | None = None) -> int`
+    accepts the new keyword argument, and `Env.write_file_sha256(...)` takes the same arguments and
+    returns `FileWrite(bytes_written: int, sha256: str | None)`.
+  - `DATA_LOSS` keeps today's mapping: `map_rpc_error` returns
+    `RpcError(details, grpc.StatusCode.DATA_LOSS)`, and no `DataLossError` subclass is added. This
+    keeps `guest_infra_error` at `SandboxProtocolError(retryable=False, status="grpc DATA_LOSS")`,
+    keeps `classify_fault` (`AC-26.2`) unchanged, and keeps Harbor's `HB-56` exact-type check
+    passing.
+  - `"file_sha256"` is read from `Client.server_info()`, which returns `ServerInfo.features`.
+- Both SDKs add a `DATA_LOSS` row with `retryable: false` to
+  `proto/testdata/client-parity/error_mapping.json` and update
+  `docs/plans/go-client-parity/parity-matrix.md`.
+- Out of scope: `SandboxHandle` and `RuntimeGuestHook` (`clients/python/src/ate_env_rl/handle.py`,
+  `runtime/`), the `ate-env` CLI, and `internal/mcp/tools.go`. They keep their current file methods,
+  which skip the trailing empty chunk.
 
 ## Pull requests
 
 1. These acceptance criteria.
-2. Proto fields in `proto/ateenv/v1alpha/guest.proto`, regenerated Go and Python stubs,
-   `guest/filesystem` implementation, `FeatureFileSHA256` in `internal/apiservice/serverinfo.go`,
-   tests named by criterion, `docs/api.md`, and `CHANGELOG.md`.
-3. `clients/go` and `clients/python` (`ate_env_rl`) support with client tests named by criterion.
+2. Proto fields and the `ReadFileRequest.mode` comment in `proto/ateenv/v1alpha/guest.proto`,
+   regenerated Go and Python stubs, `guest/filesystem` implementation and tests named by criterion,
+   `internal/apiservice` proxy tests (`SH-11`), `FeatureFileSHA256` in
+   `internal/apiservice/serverinfo.go` with the exact `features` lists in
+   `internal/apiservice/serverinfo_test.go` and `cmd/ate-env/main_test.go`, the `HB-49` and `UA-2`
+   regex pins on `guest/filesystem/service.go` (`integrations/harbor/tests/test_environment.py`,
+   `integrations/uni-agent/tests/test_provider.py`), `docs/api.md`, `docs/security/threat-model.md`
+   (new protobuf fields), and `CHANGELOG.md`.
+3. `clients/go` and `clients/python` (`ate_env_rl`) support with client tests named by criterion,
+   `clients/python/tests/fakes.py`, `proto/testdata/client-parity/error_mapping.json`, and
+   `docs/plans/go-client-parity/parity-matrix.md`.
