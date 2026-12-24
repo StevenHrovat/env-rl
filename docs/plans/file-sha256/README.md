@@ -123,9 +123,12 @@ resolve symlinks.
 snapshot or image, so `"file_sha256"` in `features` does not prove that a given environment's guest
 supports the fields.
 
-- Older `ate-env-api` (built with `unknownfields`): rejects a non-empty `expected_sha256` on the
-  first message with `InvalidArgument` ("carries field numbers") before waking a suspended
-  environment. `ReadFile` and writes without `expected_sha256` succeed with `sha256 == ""`.
+- Older `ate-env-api`: the API version and the guest version are separate. The unknown-field
+  interceptor checks requests only, and `internal/apiservice` forwards `ReadFile` and `WriteFile`
+  response messages unchanged, so an older API relays a newer guest's response `sha256` when the
+  request carries no new field. An older API built with `unknownfields` rejects a non-empty
+  `expected_sha256` on the first message with `InvalidArgument` ("carries field numbers") before
+  waking a suspended environment. Whether a response carries `sha256` depends on the guest.
 - Guest built since `66c34639` (`v0.1.0` through `v0.3.0`) behind a newer `ate-env-api`: the API
   wakes the guest and forwards the request, and the guest rejects a non-empty `expected_sha256` with
   `InvalidArgument` ("carries field numbers") without creating the file. `ReadFile` and writes
@@ -134,9 +137,10 @@ supports the fields.
   `sha256 == ""`.
 - Callers and SDKs on mixed-version fleets: treat `sha256 == ""` on a successful response as "no
   digest available", treat an `InvalidArgument` whose message contains "carries field numbers" as a
-  version mismatch (`docs/api.md`), and do not retry either. A caller that needs verification sends
-  `expected_sha256` only when it accepts that older guests fail or, before `66c34639`, skip
-  verification, and checks that the response carries a non-empty `sha256`.
+  version mismatch (`docs/api.md`), and do not retry either. A guest built before `66c34639` can
+  accept the bytes, ignore `expected_sha256`, and return no digest, so a successful write with
+  `expected_sha256` is verified only when the response carries a non-empty `sha256`. The methods
+  that return a digest report that case as an error (see Clients).
 
 ### Clients
 
@@ -149,7 +153,10 @@ supports the fields.
   - `Env.WriteFileSHA256(ctx, p, r, mode, expectedSHA256) (WriteResult, error)` and
     `Env.WriteFileAtSHA256(ctx, p, offset, r, mode, expectedSHA256) (WriteResult, error)`, where
     `WriteResult` has `BytesWritten int64` and `SHA256 string` (`""` when the guest returned no
-    digest). An empty `expectedSHA256` skips verification.
+    digest). An empty `expectedSHA256` skips verification. When `expectedSHA256` is non-empty and
+    the successful response carries `sha256 == ""` (a guest built before `66c34639`), both return a
+    non-retryable error that wraps `ErrVerificationUnavailable` and says the bytes may already have
+    been written.
   - `DATA_LOSS` keeps today's mapping: `fromGRPCError` returns an error with
     `status.Code(err) == codes.DataLoss`, no new sentinel, and `Retryable(err) == false`. The
     `read_file` and `write_file` spans and metrics (`AC-G10`) stay on the new methods.
@@ -158,9 +165,16 @@ supports the fields.
   - `Env.read_file_sha256(path) -> FileRead`, an async iterator of `bytes` with a `sha256` attribute
     that is `None` before the iterator is exhausted, after an error or early close, and when the
     guest returned `sha256 == ""`, and the digest string after exhaustion.
-  - `Env.write_file(..., *, mode=0o644, seek_offset=0, expected_sha256: str | None = None) -> int`
-    accepts the new keyword argument, and `Env.write_file_sha256(...)` takes the same arguments and
-    returns `FileWrite(bytes_written: int, sha256: str | None)`.
+  - Verified writes use
+    `Env.write_file_sha256(..., *, mode=0o644, seek_offset=0, expected_sha256: str | None = None) -> FileWrite`,
+    which returns `FileWrite(bytes_written: int, sha256: str | None)`. `Env.write_file` keeps its
+    signature and returns only `int`, so it cannot report a missing digest and does not accept
+    `expected_sha256`.
+  - When `write_file_sha256` is called with a non-empty `expected_sha256` and the successful
+    response carries `sha256 == ""` (a guest built before `66c34639`), it raises
+    `VerificationUnavailableError(EnvError)`, which is non-retryable and says the bytes may already
+    have been written. `guest_infra_error` and `classify_fault` treat it as a non-retryable protocol
+    error, not as an infrastructure error.
   - `DATA_LOSS` keeps today's mapping: `map_rpc_error` returns
     `RpcError(details, grpc.StatusCode.DATA_LOSS)`, and no `DataLossError` subclass is added. This
     keeps `guest_infra_error` at `SandboxProtocolError(retryable=False, status="grpc DATA_LOSS")`,
