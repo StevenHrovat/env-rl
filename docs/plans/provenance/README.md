@@ -76,10 +76,16 @@ Add an optional read-only `Provenance` message on `Environment`:
   environments).
 - Fork copies: `rootfs_image_digest` and `guest_image` are copied from the source's store record at
   fork time, not read from the template, because a copy resumes from the source's snapshot and an
-  operator can register a base template again under the same name with a new guest image. When the
-  source has no record (created before provenance was on, informer lag, or UID mismatch), the copy's
-  record is still written with lineage and `egress_policy_digest`, and `rootfs_image_digest` and
-  `guest_image` are `""`.
+  operator can register a base template again under the same name with a new guest image. The fork
+  reads that record from the store informer (`Store.Get`). On an informer miss or a UID mismatch, it
+  calls `Store.Read` once for the fork, before `acquireForkPrep`. `Store.Read` reads the API server
+  with the existing `list` verb (`internal/envstore/envstore.go`), as `SetEnvironmentTimeToLive`
+  already does on an informer miss or UID mismatch. `rootfs_image_digest` and `guest_image` are `""`
+  only when that read finds no matching provenance: no record, a record whose `uid` is not the
+  source actor's uid, or a record with no `provenance` key (created with labels or a TTL while
+  provenance was off, or created before provenance was on). The copy's record is still written with
+  lineage and `egress_policy_digest`. If `Store.Read` fails, the fork fails with `Unavailable` and
+  writes no copy provenance.
 - `digest`: `"v1:" + hex(sha256(canonical_bytes))`, where `canonical_bytes` is
   `"ate-env-provenance-v1\n"` followed by length-prefixed UTF-8 lines `<name>=<byte_len>:<value>\n`
   in fixed order: `template_atespace`, `template_name` (both read from `Environment.template`,
@@ -120,16 +126,23 @@ every `CreateEnvironment` writes one store object, and every `ForkEnvironment` w
 object per copy (up to 64). A create with `rootfs_image` omitted makes one additional
 `GetActorTemplate` call to read the base template; a create with `rootfs_image` set reuses the
 derived template that `ensureImageTemplate` already resolved and makes no additional call (that
-resolution itself makes 2 to 3 `GetActorTemplate` calls on a cache miss or race). PR 2 states this
-exception in `docs/plans/ate-env-api/acceptance-criteria.md` and `environment-metadata.md`.
+resolution itself makes 2 to 3 `GetActorTemplate` calls on a cache miss or race, and more during a
+recreate or `delete_time` wait, `TG-8`, #355). With provenance on, `DeleteEnvironment` also deletes
+the environment's store object, and `SweepOrphans` lists store objects every 30 s. PR 2 states this
+exception in `docs/plans/ate-env-api/acceptance-criteria.md` and `environment-metadata.md`, and
+updates the `--environment-store` help text (`cmd/ate-env-api/main.go`).
 
 - **Provenance on:** `GetServerInfoResponse.features` lists `"provenance"`. `CreateEnvironment`,
   `ForkEnvironment`, and `SetEnvironmentTimeToLive` return the written provenance directly without
   waiting for the informer. `GetEnvironment` and `ListEnvironments` read provenance from the store
-  informer (`withMetadata`), adding zero Substrate control-plane RPCs and zero router calls. During
-  informer lag, on UID mismatch after ID reuse, or for environments created before provenance was
-  on, `Environment.provenance` is unset (`nil`). On partial failure during `ForkEnvironment`, the
-  rollback of `AE-13` and `AE-19` removes the copy actors that the failed call owns, with their
+  informer (`withMetadata`, and `attachRecord` on the `label_selector` path of `ListEnvironments`),
+  adding zero Substrate control-plane RPCs and zero router calls. On `GetEnvironment` and
+  `ListEnvironments`, during informer lag, on UID mismatch after ID reuse, or for environments
+  created before provenance was on, `Environment.provenance` is unset (`nil`). A matching record
+  with no `provenance` key returns `Environment.provenance` unset (`nil`) on `GetEnvironment`,
+  `ListEnvironments`, and `SetEnvironmentTimeToLive`, not an empty `Provenance`. On partial failure
+  during `ForkEnvironment`,
+  the rollback of `AE-13` and `AE-19` removes the copy actors that the failed call owns, with their
   store records, and `forkPrep.release` deletes the fork tag only when the last holder leaves and no
   copy needs it.
 - **Failures on create:** with `rootfs_image == ""`, the provenance `GetActorTemplate` of the base
