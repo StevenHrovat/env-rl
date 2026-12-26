@@ -77,15 +77,17 @@ Add an optional read-only `Provenance` message on `Environment`:
 - Fork copies: `rootfs_image_digest` and `guest_image` are copied from the source's store record at
   fork time, not read from the template, because a copy resumes from the source's snapshot and an
   operator can register a base template again under the same name with a new guest image. The fork
-  reads that record from the store informer (`Store.Get`). On an informer miss or a UID mismatch, it
-  calls `Store.Read` once for the fork, before `acquireForkPrep`. `Store.Read` reads the API server
-  with the existing `list` verb (`internal/envstore/envstore.go`), as `SetEnvironmentTimeToLive`
-  already does on an informer miss or UID mismatch. `rootfs_image_digest` and `guest_image` are `""`
-  only when that read finds no matching provenance: no record, a record whose `uid` is not the
-  source actor's uid, or a record with no `provenance` key (created with labels or a TTL while
-  provenance was off, or created before provenance was on). The copy's record is still written with
-  lineage and `egress_policy_digest`. If `Store.Read` fails, the fork fails with `Unavailable` and
-  writes no copy provenance.
+  reads that record from the store informer (`Store.Get`). On an informer miss, a UID mismatch, or a
+  same-UID informer entry with no `provenance` key, it calls `Store.Read` once for the fork, before
+  `acquireForkPrep`. The last case covers an informer entry that still shows only a TTL while the
+  API server already has provenance. `Store.Read` reads the API server with the existing `list` verb
+  (`internal/envstore/envstore.go`), as `SetEnvironmentTimeToLive` already does on an informer miss
+  or UID mismatch. `rootfs_image_digest` and `guest_image` are `""` only when the record used for
+  the copy finds no matching provenance: no record, a record whose `uid` is not the source actor's
+  uid, or a record with no `provenance` key (created with labels or a TTL while provenance was off,
+  or created before provenance was on). The copy's record is still written with lineage and
+  `egress_policy_digest`. If `Store.Read` fails, the fork fails with `Unavailable` and writes no
+  copy provenance.
 - `digest`: `"v1:" + hex(sha256(canonical_bytes))`, where `canonical_bytes` is
   `"ate-env-provenance-v1\n"` followed by length-prefixed UTF-8 lines `<name>=<byte_len>:<value>\n`
   in fixed order: `template_atespace`, `template_name` (both read from `Environment.template`,
@@ -141,10 +143,9 @@ updates the `--environment-store` help text (`cmd/ate-env-api/main.go`).
   created before provenance was on, `Environment.provenance` is unset (`nil`). A matching record
   with no `provenance` key returns `Environment.provenance` unset (`nil`) on `GetEnvironment`,
   `ListEnvironments`, and `SetEnvironmentTimeToLive`, not an empty `Provenance`. On partial failure
-  during `ForkEnvironment`,
-  the rollback of `AE-13` and `AE-19` removes the copy actors that the failed call owns, with their
-  store records, and `forkPrep.release` deletes the fork tag only when the last holder leaves and no
-  copy needs it.
+  during `ForkEnvironment`, the rollback of `AE-13` and `AE-19` removes the copy actors that the
+  failed call owns, with their store records, and `forkPrep.release` deletes the fork tag only when
+  the last holder leaves and no copy needs it.
 - **Failures on create:** with `rootfs_image == ""`, the provenance `GetActorTemplate` of the base
   template runs after `CreateActor`, because `CreateActor` has already failed for a missing
   template. If that read fails, or the provenance store write fails, the create rolls back like
