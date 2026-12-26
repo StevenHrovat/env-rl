@@ -63,7 +63,10 @@ On the first message, `WriteFile` validates in this order and stops at the first
 3. Non-empty malformed `expected_sha256`: `InvalidArgument`.
 4. With `expected_sha256 != ""` and `seek_offset == 0`: a resolved path equal to the confined root
    (`filePath == s.rootDir`, reached by `path` `.` or the root itself) is `InvalidArgument`, and a
-   target that is an existing directory is `InvalidArgument`.
+   target that is an existing directory is `InvalidArgument`. PR 2 uses `os.Lstat`, not `os.Stat`,
+   for these existing-target checks, so a symlink is judged as the link itself: a symlink to a
+   directory is not an existing directory and is replaced by the new regular file, as any other
+   symlink at the target path is.
 
 Steps 2 to 4 run before `os.MkdirAll`, so rejected requests create no parent directories. Today
 `seek_offset < 0` is checked after `os.MkdirAll` (`guest/filesystem/service.go:209-225`). PR 2 moves
@@ -93,9 +96,10 @@ resolve symlinks.
   file's permission bits, whatever `mode` the request carries, matching `os.OpenFile` with `O_TRUNC`
   today and the `guest.proto` comment that `mode` applies when the file is created. When the target
   does not exist, the new file gets `mode & 0o777` (or `0644` when `mode == 0`) with the process
-  umask applied. When the target path is a symlink, `os.Rename` replaces the link itself with the
-  new regular file, which differs from today's direct write that follows the link. PR 2 documents
-  this difference in `guest.proto` and `docs/api.md`.
+  umask applied. When the target path is a symlink, `os.Lstat` sees the link, not its referent, and
+  `os.Rename` replaces the link itself with the new regular file, which differs from today's direct
+  write that follows the link. A symlink is not an existing regular file, so the new file gets the
+  new-file mode above. PR 2 documents this difference in `guest.proto` and `docs/api.md`.
 - `seek_offset == 0` with `expected_sha256 == ""`: the guest writes as today while computing the
   SHA-256 incrementally and returns `WriteFileResponse.sha256`.
 - `seek_offset > 0`: `sha256` and `expected_sha256` cover only the bytes streamed in that RPC,
@@ -173,8 +177,12 @@ supports the fields.
   - When `write_file_sha256` is called with a non-empty `expected_sha256` and the successful
     response carries `sha256 == ""` (a guest built before `66c34639`), it raises
     `VerificationUnavailableError(EnvError)`, which is non-retryable and says the bytes may already
-    have been written. `guest_infra_error` and `classify_fault` treat it as a non-retryable protocol
-    error, not as an infrastructure error.
+    have been written. `guest_infra_error`
+    (`clients/python/src/ate_env_rl/runtime/substrate_env_client.py`) falls back to a retryable
+    `InfrastructureError` for an unknown `EnvError` subclass, so PR 3 maps
+    `VerificationUnavailableError` there to `SandboxProtocolError` with `retryable=False` before
+    that fallback. `classify_fault` then sees that `SandboxProtocolError`: `tier1_before_episode` /
+    `other` before the episode, and `tier3_during_episode` / `other` during it.
   - `DATA_LOSS` keeps today's mapping: `map_rpc_error` returns
     `RpcError(details, grpc.StatusCode.DATA_LOSS)`, and no `DataLossError` subclass is added. This
     keeps `guest_infra_error` at `SandboxProtocolError(retryable=False, status="grpc DATA_LOSS")`,
@@ -200,5 +208,7 @@ supports the fields.
    `integrations/uni-agent/tests/test_provider.py`), `docs/api.md`, `docs/security/threat-model.md`
    (new protobuf fields), and `CHANGELOG.md`.
 3. `clients/go` and `clients/python` (`ate_env_rl`) support with client tests named by criterion,
-   `clients/python/tests/fakes.py`, `proto/testdata/client-parity/error_mapping.json`, and
+   `clients/python/src/ate_env_rl/runtime/substrate_env_client.py` (map
+   `VerificationUnavailableError` in `guest_infra_error`), `clients/python/tests/fakes.py`,
+   `proto/testdata/client-parity/error_mapping.json`, and
    `docs/plans/go-client-parity/parity-matrix.md`.
